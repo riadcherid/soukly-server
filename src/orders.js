@@ -95,6 +95,7 @@ function publicItem(row) {
 function publicOrder(row, items, { includeHandoverCode = false } = {}) {
   return {
     id: row.id,
+    merchant_id: row.merchant_id ?? null,
     customer_id: row.customer_id,
     customer_name: row.customer_name ?? null,
     customer_email: row.customer_email ?? null,
@@ -309,12 +310,23 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
       // Prix d'achat figé sur la ligne (v0.7.14) : la marge historique
       // reste exacte même si le prix d'achat du produit change ensuite.
       purchasePriceCents: product.purchase_price_cents ?? 0,
+      merchantId: product.merchant_id ?? null,
       quantity,
       weight_grams,
       unit_price_cents: product.price_cents,
       line_total_cents: line_total,
     });
   }
+
+  // Marketplace (étape 1) : une commande = un seul commerce. Les
+  // produits historiques (merchant_id NULL) restent commandables
+  // comme avant ; mélanger deux commerces (ou historique + commerce)
+  // est refusé proprement.
+  const merchantIds = new Set(lines.map((l) => l.merchantId));
+  if (merchantIds.size > 1) {
+    return res.status(400).json({ ok: false, error: 'mixed_merchants' });
+  }
+  const merchantId = lines[0]?.merchantId ?? null;
 
   const itemsTotal = lines.reduce((sum, l) => sum + l.line_total_cents, 0);
   // Taxes TPS/TVQ (source de vérité côté serveur) : par ligne selon
@@ -364,8 +376,8 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
          (customer_id, mode, status, address, postal_code, phone, note,
           delivery_fee_cents, service_fee_cents, tip_cents, tps_cents, tvq_cents, deposit_cents,
           estimated_total_cents, total_cents, delivery_zone, delivery_code, daily_number, handover_code,
-          created_at, updated_at)
-       VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10, $11, $16, $12, $12, $13, $15, $17, $18, $14, $14)
+          merchant_id, created_at, updated_at)
+       VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10, $11, $16, $12, $12, $13, $15, $17, $18, $19, $14, $14)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -374,7 +386,7 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
       String(body.note || '').trim() || null,
       fees.delivery_fee_cents, fees.service_fee_cents, tip,
       taxes.tps_cents, taxes.tvq_cents,
-      total, fees.delivery_zone, now, deliveryCode, deposit, dailyNumber, handoverCode,
+      total, fees.delivery_zone, now, deliveryCode, deposit, dailyNumber, handoverCode, merchantId,
     );
     const created = result.rows[0];
     for (const l of lines) {

@@ -18,6 +18,7 @@ import { addressRouter } from './address.js';
 import { reportsRouter } from './reports.js';
 import { statsRouter } from './stats.js';
 import { messagesRouter } from './messages.js';
+import { merchantsRouter, adminMerchantsRouter } from './merchants.js';
 
 await initSchema();
 
@@ -69,11 +70,13 @@ app.use('/api', ordersRouter);
 app.use('/api', courierRouter);
 app.use('/api', notificationsRouter);
 app.use('/api', messagesRouter);
+app.use('/api', merchantsRouter);
 app.use('/api', addressRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/admin', uploadRouter);
 app.use('/api/admin', reportsRouter);
 app.use('/api/admin', statsRouter);
+app.use('/api/admin', adminMerchantsRouter);
 app.use('/api/images', imagesRouter);
 app.use('/api', googleRouter);
 

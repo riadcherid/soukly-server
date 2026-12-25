@@ -13,6 +13,7 @@ function toProduct(row) {
   const priceUnit = row.price_unit || (row.sold_by_weight ? 'lb' : 'piece');
   return {
     id: row.id,
+    merchant_id: row.merchant_id ?? null,
     name: row.name,
     description: row.description,
     category: row.category_key,
@@ -34,7 +35,15 @@ export { toProduct };
 
 catalogRouter.get('/catalog', async (req, res) => {
   const categories = await all('SELECT key, label, sort FROM categories ORDER BY sort');
-  const products = (await all('SELECT * FROM products ORDER BY id')).map(toProduct);
+  // Marketplace (étape 1) : ?merchant_id= limite le catalogue aux
+  // produits d'un commerce. Sans le paramètre, comportement
+  // historique inchangé (tout le catalogue, merchant_id NULL inclus).
+  const merchantId = Number(req.query.merchant_id);
+  const products = (
+    Number.isInteger(merchantId) && merchantId > 0
+      ? await all('SELECT * FROM products WHERE merchant_id = $1 ORDER BY id', merchantId)
+      : await all('SELECT * FROM products ORDER BY id')
+  ).map(toProduct);
   const inv = await get('SELECT date, note, updated_at FROM inventory WHERE id = 1');
   res.json({
     ok: true,

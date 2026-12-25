@@ -383,3 +383,52 @@ CREATE TABLE IF NOT EXISTS order_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_order_messages_order
   ON order_messages (order_id);
+
+-- Marketplace halal maghrébine (décision de Riad, 2026-12-24) :
+-- les marchés / fast-foods / boucheries / pâtisseries s'inscrivent
+-- eux-mêmes dans l'application (statut en_attente), Riad approuve,
+-- marque « halal vérifié » et fixe la commission ; lui prend en
+-- charge les livraisons. Étape 1 : fondation seulement.
+CREATE TABLE IF NOT EXISTS merchants (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('marche', 'fast_food', 'boucherie', 'patisserie')),
+  description TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL,
+  city TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  halal_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  status TEXT NOT NULL DEFAULT 'en_attente'
+    CHECK (status IN ('en_attente', 'approuve', 'refuse')),
+  commission_pct NUMERIC(5,2) NOT NULL DEFAULT 10.00,
+  opening_hours TEXT,
+  delivery_radius_km NUMERIC(6,2),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merchants_status ON merchants(status);
+CREATE INDEX IF NOT EXISTS idx_merchants_city ON merchants(city);
+
+-- Rattachement rétrocompatible : produits et commandes existants
+-- gardent merchant_id NULL (catalogue historique Soukly) ; les
+-- nouveaux produits/commandes d'un commerce le porteront.
+ALTER TABLE products ADD COLUMN IF NOT EXISTS merchant_id INTEGER
+  REFERENCES merchants(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_id INTEGER
+  REFERENCES merchants(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_products_merchant ON products(merchant_id);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant ON orders(merchant_id);
+
+-- Commission 10 % pour chaque commerce (Riad, 2026-12-24),
+-- modifiable par l'admin commerce par commerce.
+ALTER TABLE merchants ALTER COLUMN commission_pct SET DEFAULT 10.00;
+
+-- Frais de livraison selon la distance commerce → client (Riad,
+-- 2026-12-24) : position du commerce + distance figée sur la
+-- commande. Les paliers de prix vivent dans src/fees.js
+-- (quoteDistanceFee) ; le branchement au checkout = étape 2.
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(8,2);
