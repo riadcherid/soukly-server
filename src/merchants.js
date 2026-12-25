@@ -14,6 +14,16 @@
 // Mot de passe haché bcrypt comme les clients/livreurs, jeton JWT
 // portant `merchant_id` (un jeton client ou livreur ne passe pas
 // `requireMerchant`, et inversement).
+//
+// Informations complètes après approbation (Riad, 2026-12-24) :
+// un commerce approuvé doit remplir raison sociale, NEQ, TPS, TVQ,
+// responsable, courriel de facturation et coordonnées bancaires.
+// Tant que le profil n'est pas complet, il peut se connecter et
+// compléter, mais il n'est PAS visible publiquement et ne reçoit
+// pas de commandes. Le numéro de compte bancaire est chiffré au
+// repos (AES-256-GCM) et n'est jamais renvoyé par l'API (masqué,
+// 4 derniers chiffres seulement), ni journalisé.
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -33,6 +43,216 @@ const PASSWORD_MIN_LENGTH = 8;
 
 export const MERCHANT_TYPES = ['marche', 'fast_food', 'boucherie', 'patisserie'];
 export const MERCHANT_STATUSES = ['en_attente', 'approuve', 'refuse'];
+
+// --- Profil complet (légal + TPS/TVQ + banque) ---
+
+/// Champs obligatoires pour qu'un commerce approuvé devienne
+/// visible publiquement et reçoive des commandes. L'adresse de
+/// facturation est facultative (seulement si différente).
+export const MERCHANT_PROFILE_REQUIRED_FIELDS = [
+  'legal_name',
+  'neq',
+  'gst_number',
+  'qst_number',
+  'responsible_name',
+  'billing_email',
+  'bank_account_holder',
+  'bank_institution',
+  'bank_transit',
+  'bank_account_number',
+];
+
+function profileFieldPresent(row, field) {
+  if (field === 'bank_account_number') {
+    return Boolean(row?.bank_account_ciphertext && row?.bank_account_last4);
+  }
+  return String(row?.[field] || '').trim() !== '';
+}
+
+/// { profile_complete, missing_fields } calculés depuis la ligne.
+export function merchantProfileStatus(row) {
+  const missing = MERCHANT_PROFILE_REQUIRED_FIELDS.filter(
+    (field) => !profileFieldPresent(row, field),
+  );
+  return { profile_complete: missing.length === 0, missing_fields: missing };
+}
+
+export function isMerchantProfileComplete(row) {
+  return merchantProfileStatus(row).profile_complete;
+}
+
+/// Fragment SQL « profil complet » (mêmes champs que ci-dessus),
+/// pour filtrer la liste publique / le détail / les devis.
+export const MERCHANT_PROFILE_COMPLETE_SQL = `(
+  COALESCE(legal_name, '') <> '' AND COALESCE(neq, '') <> ''
+  AND COALESCE(gst_number, '') <> '' AND COALESCE(qst_number, '') <> ''
+  AND COALESCE(responsible_name, '') <> ''
+  AND COALESCE(billing_email, '') <> ''
+  AND COALESCE(bank_account_holder, '') <> ''
+  AND COALESCE(bank_institution, '') <> ''
+  AND COALESCE(bank_transit, '') <> ''
+  AND COALESCE(bank_account_ciphertext, '') <> ''
+  AND COALESCE(bank_account_last4, '') <> ''
+)`;
+
+// Chiffrement du numéro de compte : AES-256-GCM, clé dérivée par
+// HKDF d'un secret d'environnement. Clé dédiée préférée
+// (MERCHANT_BANK_ENCRYPTION_KEY) ; à défaut, JWT_SECRET existant
+// (dérivation séparée par domaine, jamais la clé JWT telle quelle).
+// Limite assumée : si JWT_SECRET change, les comptes chiffrés avec
+// l'ancien secret deviennent illisibles (le commerce devra
+// ressaisir son numéro) — définir la clé dédiée avant les vrais
+// versements. Sans aucun secret utilisable, on refuse de stocker
+// le numéro plutôt que de le garder en clair.
+function bankEncryptionKey(secret) {
+  const material =
+    secret ??
+    process.env.MERCHANT_BANK_ENCRYPTION_KEY ??
+    (process.env.JWT_SECRET && process.env.JWT_SECRET !== 'dev-secret-change-me'
+      ? process.env.JWT_SECRET
+      : null);
+  if (!material) return null;
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      String(material),
+      'soukly-merchant-bank-v1',
+      'bank-account-number',
+      32,
+    ),
+  );
+}
+
+/// Chiffre un numéro de compte → « v1:<iv>:<tag>:<cipher> » (base64),
+/// ou null si aucun secret d'environnement n'est disponible.
+export function encryptBankAccountNumber(accountNumber, secret) {
+  const key = bankEncryptionKey(secret);
+  if (!key) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(String(accountNumber), 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return [
+    'v1',
+    iv.toString('base64'),
+    tag.toString('base64'),
+    encrypted.toString('base64'),
+  ].join(':');
+}
+
+/// Déchiffre (usage interne futur : versements). Jamais exposé par
+/// l'API. Renvoie null si format/clé invalides.
+export function decryptBankAccountNumber(ciphertext, secret) {
+  const key = bankEncryptionKey(secret);
+  if (!key || typeof ciphertext !== 'string') return null;
+  const parts = ciphertext.split(':');
+  if (parts.length !== 4 || parts[0] !== 'v1') return null;
+  try {
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(parts[1], 'base64'),
+    );
+    decipher.setAuthTag(Buffer.from(parts[2], 'base64'));
+    return Buffer.concat([
+      decipher.update(Buffer.from(parts[3], 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function digitsOnly(value) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+function normalizeTaxNumber(value) {
+  return String(value || '').replace(/[\s-]/g, '').toUpperCase();
+}
+
+/// Validation pure d'une mise à jour du profil complet (PUT
+/// /merchants/me/profile, partielle : seuls les champs présents
+/// sont touchés, chaîne vide = effacer). Renvoie { error } ou
+/// { updates } (colonnes SQL ; le numéro de compte arrive déjà
+/// chiffré + last4, jamais en clair dans `updates`).
+/// Formats usuels, sans bloquer à tort : NEQ 10 chiffres ;
+/// TPS 9 chiffres (+ RT0001 facultatif) ; TVQ 10 chiffres
+/// (+ TQ0001 facultatif) ; institution 3 chiffres, transit
+/// 5 chiffres, compte 7 à 12 chiffres.
+export function validateMerchantProfileUpdate(body, secret) {
+  const updates = {};
+  const text = (field, max, error) => {
+    if (body?.[field] === undefined) return null;
+    const value = String(body[field] || '').trim();
+    if (value.length > max) return error;
+    updates[field] = value || null;
+    return null;
+  };
+  let error =
+    text('legal_name', 200, 'legal_name_too_long') ||
+    text('billing_address', 300, 'billing_address_too_long') ||
+    text('responsible_name', 120, 'responsible_name_too_long') ||
+    text('bank_account_holder', 120, 'bank_account_holder_too_long');
+  if (error) return { error };
+
+  if (body?.neq !== undefined) {
+    const neq = digitsOnly(body.neq);
+    if (neq && neq.length !== 10) return { error: 'neq_invalid' };
+    updates.neq = neq || null;
+  }
+  if (body?.gst_number !== undefined) {
+    const gst = normalizeTaxNumber(body.gst_number);
+    if (gst && !/^\d{9}(RT\d{4})?$/.test(gst)) {
+      return { error: 'gst_number_invalid' };
+    }
+    updates.gst_number = gst || null;
+  }
+  if (body?.qst_number !== undefined) {
+    const qst = normalizeTaxNumber(body.qst_number);
+    if (qst && !/^\d{10}(TQ\d{4})?$/.test(qst)) {
+      return { error: 'qst_number_invalid' };
+    }
+    updates.qst_number = qst || null;
+  }
+  if (body?.billing_email !== undefined) {
+    const email = normalizeEmail(body.billing_email);
+    if (email && !isValidEmail(email)) return { error: 'billing_email_invalid' };
+    updates.billing_email = email || null;
+  }
+  if (body?.bank_institution !== undefined) {
+    const institution = digitsOnly(body.bank_institution);
+    if (institution && institution.length !== 3) {
+      return { error: 'bank_institution_invalid' };
+    }
+    updates.bank_institution = institution || null;
+  }
+  if (body?.bank_transit !== undefined) {
+    const transit = digitsOnly(body.bank_transit);
+    if (transit && transit.length !== 5) return { error: 'bank_transit_invalid' };
+    updates.bank_transit = transit || null;
+  }
+  if (body?.bank_account_number !== undefined) {
+    const account = digitsOnly(body.bank_account_number);
+    if (!account) {
+      updates.bank_account_ciphertext = null;
+      updates.bank_account_last4 = null;
+    } else {
+      if (account.length < 7 || account.length > 12) {
+        return { error: 'bank_account_number_invalid' };
+      }
+      const ciphertext = encryptBankAccountNumber(account, secret);
+      if (!ciphertext) return { error: 'bank_encryption_not_configured' };
+      updates.bank_account_ciphertext = ciphertext;
+      updates.bank_account_last4 = account.slice(-4);
+    }
+  }
+  if (Object.keys(updates).length === 0) return { error: 'nothing_to_update' };
+  return { updates };
+}
 
 /// Vue publique d'un commerce (liste + détail client) : jamais le
 /// courriel de connexion, le mot de passe ni la commission.
@@ -55,14 +275,34 @@ export function publicMerchant(row) {
   };
 }
 
-/// Vue admin / commerce connecté : ajoute courriel, statut et
-/// commission (jamais le hash du mot de passe).
+/// Vue admin / commerce connecté : ajoute courriel, statut,
+/// commission et le profil complet (légal, TPS/TVQ, banque
+/// MASQUÉE — jamais le numéro de compte complet, ni le texte
+/// chiffré, ni le hash du mot de passe).
 export function adminMerchant(row) {
+  const { profile_complete, missing_fields } = merchantProfileStatus(row);
   return {
     ...publicMerchant(row),
     email: row.email,
     status: row.status,
     commission_pct: Number(row.commission_pct),
+    profile_complete,
+    missing_fields,
+    legal_name: row.legal_name || null,
+    neq: row.neq || null,
+    gst_number: row.gst_number || null,
+    qst_number: row.qst_number || null,
+    billing_address: row.billing_address || null,
+    responsible_name: row.responsible_name || null,
+    billing_email: row.billing_email || null,
+    bank_account_holder: row.bank_account_holder || null,
+    bank_institution: row.bank_institution || null,
+    bank_transit: row.bank_transit || null,
+    bank_account_last4: row.bank_account_last4 || null,
+    bank_account_masked: row.bank_account_last4
+      ? `••••${row.bank_account_last4}`
+      : null,
+    profile_completed_at: row.profile_completed_at || null,
     updated_at: row.updated_at,
   };
 }
@@ -265,7 +505,58 @@ merchantsRouter.get('/merchants/me', requireMerchant, (req, res) => {
   return res.json({ ok: true, merchant: adminMerchant(req.merchant) });
 });
 
-// GET /api/merchants — liste publique des commerces APPROUVÉS.
+// GET /api/merchants/me/profile — informations complètes du
+// commerce connecté (banque masquée) + champs manquants.
+merchantsRouter.get('/merchants/me/profile', requireMerchant, (req, res) => {
+  const merchant = adminMerchant(req.merchant);
+  return res.json({
+    ok: true,
+    merchant,
+    profile_complete: merchant.profile_complete,
+    missing_fields: merchant.missing_fields,
+  });
+});
+
+// PUT /api/merchants/me/profile — compléter / mettre à jour ses
+// informations (légal, TPS/TVQ, banque). Partiel : seuls les
+// champs envoyés sont touchés. Le numéro de compte est chiffré
+// avant stockage et n'est jamais renvoyé (masqué seulement).
+// Quand le profil devient complet, profile_completed_at est
+// posé ; s'il redevient incomplet, il est effacé.
+merchantsRouter.put('/merchants/me/profile', requireMerchant, async (req, res) => {
+  const { error, updates } = validateMerchantProfileUpdate(req.body);
+  if (error) return res.status(400).json({ ok: false, error });
+  const merged = { ...req.merchant, ...updates };
+  const { profile_complete } = merchantProfileStatus(merged);
+  updates.profile_completed_at = profile_complete
+    ? req.merchant.profile_completed_at || new Date().toISOString()
+    : null;
+  const setClauses = [];
+  const params = [];
+  for (const [column, value] of Object.entries(updates)) {
+    params.push(value);
+    setClauses.push(`${column} = $${params.length}`);
+  }
+  params.push(new Date().toISOString());
+  setClauses.push(`updated_at = $${params.length}`);
+  params.push(req.merchant.id);
+  const result = await run(
+    `UPDATE merchants SET ${setClauses.join(', ')}
+     WHERE id = $${params.length} RETURNING *`,
+    ...params,
+  );
+  const merchant = adminMerchant(result.rows[0]);
+  return res.json({
+    ok: true,
+    merchant,
+    profile_complete: merchant.profile_complete,
+    missing_fields: merchant.missing_fields,
+  });
+});
+
+// GET /api/merchants — liste publique des commerces APPROUVÉS
+// dont le profil est COMPLET (légal + TPS/TVQ + banque) : un
+// commerce approuvé mais incomplet n'est pas visible.
 // Filtres facultatifs : ?city=Laval (insensible à la casse),
 // ?type=marche|fast_food|boucherie|patisserie.
 merchantsRouter.get('/merchants', async (req, res) => {
@@ -274,7 +565,7 @@ merchantsRouter.get('/merchants', async (req, res) => {
   if (type && !MERCHANT_TYPES.includes(type)) {
     return res.status(400).json({ ok: false, error: 'type_invalid' });
   }
-  const clauses = [`status = 'approuve'`];
+  const clauses = [`status = 'approuve'`, MERCHANT_PROFILE_COMPLETE_SQL];
   const params = [];
   if (city) {
     params.push(city);
@@ -292,16 +583,17 @@ merchantsRouter.get('/merchants', async (req, res) => {
   return res.json({ ok: true, merchants: rows.map(publicMerchant) });
 });
 
-// GET /api/merchants/:id — détail public (approuvés seulement ;
-// un commerce en attente ou refusé répond 404, comme s'il
-// n'existait pas).
+// GET /api/merchants/:id — détail public (approuvés au profil
+// complet seulement ; en attente, refusé ou incomplet = 404,
+// comme s'il n'existait pas).
 merchantsRouter.get('/merchants/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(404).json({ ok: false, error: 'merchant_not_found' });
   }
   const merchant = await get(
-    `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'`,
+    `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'
+        AND ${MERCHANT_PROFILE_COMPLETE_SQL}`,
     id,
   );
   if (!merchant) {
@@ -327,7 +619,8 @@ merchantsRouter.post('/merchants/:id/delivery-quote', async (req, res) => {
   }
   const merchant = Number.isInteger(id) && id > 0
     ? await get(
-        `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'`,
+        `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'
+        AND ${MERCHANT_PROFILE_COMPLETE_SQL}`,
         id,
       )
     : null;

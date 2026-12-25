@@ -123,3 +123,135 @@ test('haversine : Montréal → Laval ≈ 15 km', () => {
   const km = haversineKm(45.5019, -73.5674, 45.6066, -73.7124);
   assert.ok(km > 13 && km < 17, `distance=${km}`);
 });
+
+// --- Profil complet après approbation (légal + TPS/TVQ + banque) ---
+import {
+  decryptBankAccountNumber,
+  encryptBankAccountNumber,
+  isMerchantProfileComplete,
+  merchantProfileStatus,
+  validateMerchantProfileUpdate,
+} from '../src/merchants.js';
+
+const TEST_SECRET = 'secret-de-test-pour-chiffrement';
+const completeProfileBody = {
+  legal_name: 'Marché Test Halal inc.',
+  neq: '1234567890',
+  gst_number: '123456789RT0001',
+  qst_number: '1234567890TQ0001',
+  billing_address: '456 rue Facturation, Laval',
+  responsible_name: 'Responsable Test',
+  billing_email: 'Facturation@Exemple.ca',
+  bank_account_holder: 'Marché Test Halal inc.',
+  bank_institution: '003',
+  bank_transit: '12345',
+  bank_account_number: '7654321',
+};
+
+test('profil complet : validation, normalisation, compte chiffré', () => {
+  const { error, updates } = validateMerchantProfileUpdate(
+    completeProfileBody,
+    TEST_SECRET,
+  );
+  assert.equal(error, undefined);
+  assert.equal(updates.billing_email, 'facturation@exemple.ca');
+  assert.equal(updates.bank_account_last4, '4321');
+  // Le numéro complet ne doit apparaître nulle part dans updates.
+  assert.equal(JSON.stringify(updates).includes('7654321'), false);
+  assert.ok(updates.bank_account_ciphertext.startsWith('v1:'));
+  assert.equal(
+    decryptBankAccountNumber(updates.bank_account_ciphertext, TEST_SECRET),
+    '7654321',
+  );
+  assert.equal(
+    decryptBankAccountNumber(updates.bank_account_ciphertext, 'autre-secret'),
+    null,
+  );
+  const row = { status: 'approuve', ...updates };
+  assert.equal(isMerchantProfileComplete(row), true);
+  assert.deepEqual(merchantProfileStatus(row).missing_fields, []);
+});
+
+test('profil incomplet : champs manquants, formats invalides refusés', () => {
+  const status = merchantProfileStatus({ status: 'approuve' });
+  assert.equal(status.profile_complete, false);
+  assert.ok(status.missing_fields.includes('gst_number'));
+  assert.ok(status.missing_fields.includes('bank_account_number'));
+  assert.equal(
+    validateMerchantProfileUpdate({ neq: '123' }, TEST_SECRET).error,
+    'neq_invalid',
+  );
+  assert.equal(
+    validateMerchantProfileUpdate({ gst_number: 'ABC' }, TEST_SECRET).error,
+    'gst_number_invalid',
+  );
+  assert.equal(
+    validateMerchantProfileUpdate({ qst_number: '123456789' }, TEST_SECRET).error,
+    'qst_number_invalid',
+  );
+  assert.equal(
+    validateMerchantProfileUpdate({ bank_institution: '12' }, TEST_SECRET).error,
+    'bank_institution_invalid',
+  );
+  assert.equal(
+    validateMerchantProfileUpdate({ bank_transit: '123' }, TEST_SECRET).error,
+    'bank_transit_invalid',
+  );
+  assert.equal(
+    validateMerchantProfileUpdate({ bank_account_number: '123' }, TEST_SECRET)
+      .error,
+    'bank_account_number_invalid',
+  );
+  // TPS/TVQ sans suffixe RT/TQ acceptés (pas de blocage à tort).
+  assert.equal(
+    validateMerchantProfileUpdate(
+      { gst_number: '123 456 789', qst_number: '1234567890' },
+      TEST_SECRET,
+    ).error,
+    undefined,
+  );
+});
+
+test('vue admin/commerce : banque masquée, jamais le compte complet', () => {
+  const { updates } = validateMerchantProfileUpdate(
+    completeProfileBody,
+    TEST_SECRET,
+  );
+  const row = {
+    id: 2, name: 'Marché Test', type: 'marche', description: '',
+    address: '1 rue A', city: 'Laval', phone: '5145550100',
+    email: 'test@exemple.ca', password_hash: '$2a$10$hash',
+    halal_verified: true, status: 'approuve', commission_pct: '10.00',
+    opening_hours: null, delivery_radius_km: null,
+    created_at: '2026-12-24T00:00:00.000Z',
+    updated_at: '2026-12-24T00:00:00.000Z',
+    ...updates,
+  };
+  const adm = adminMerchant(row);
+  assert.equal(adm.profile_complete, true);
+  assert.equal(adm.gst_number, '123456789RT0001');
+  assert.equal(adm.qst_number, '1234567890TQ0001');
+  assert.equal(adm.bank_account_masked, '••••4321');
+  assert.equal('bank_account_ciphertext' in adm, false);
+  assert.equal(JSON.stringify(adm).includes('7654321'), false);
+  const pub = publicMerchant(row);
+  assert.equal(JSON.stringify(pub).includes('123456789'), false);
+  assert.equal('gst_number' in pub, false);
+});
+
+test('chiffrement : sans secret, refus plutôt que clair', () => {
+  const savedBank = process.env.MERCHANT_BANK_ENCRYPTION_KEY;
+  const savedJwt = process.env.JWT_SECRET;
+  delete process.env.MERCHANT_BANK_ENCRYPTION_KEY;
+  delete process.env.JWT_SECRET;
+  try {
+    assert.equal(encryptBankAccountNumber('7654321'), null);
+    assert.equal(
+      validateMerchantProfileUpdate({ bank_account_number: '7654321' }).error,
+      'bank_encryption_not_configured',
+    );
+  } finally {
+    if (savedBank !== undefined) process.env.MERCHANT_BANK_ENCRYPTION_KEY = savedBank;
+    if (savedJwt !== undefined) process.env.JWT_SECRET = savedJwt;
+  }
+});

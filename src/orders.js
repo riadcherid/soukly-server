@@ -16,6 +16,7 @@ import {
   notifyNewOrder,
   notifyOrderStatusChange,
 } from './notifications.js';
+import { isMerchantProfileComplete } from './merchants.js';
 
 const ORDER_STATUSES = ['recue', 'en_preparation', 'prete', 'en_livraison', 'terminee', 'annulee'];
 const ITEM_STATUSES = ['a_collecter', 'collecte', 'manquant'];
@@ -327,6 +328,19 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'mixed_merchants' });
   }
   const merchantId = lines[0]?.merchantId ?? null;
+
+  // Un commerce ne reçoit des commandes que s'il est approuvé ET
+  // son profil complet (légal + TPS/TVQ + banque, Riad 2026-12-24).
+  if (merchantId != null) {
+    const merchant = await get('SELECT * FROM merchants WHERE id = $1', merchantId);
+    if (
+      !merchant ||
+      merchant.status !== 'approuve' ||
+      !isMerchantProfileComplete(merchant)
+    ) {
+      return res.status(400).json({ ok: false, error: 'merchant_unavailable' });
+    }
+  }
 
   const itemsTotal = lines.reduce((sum, l) => sum + l.line_total_cents, 0);
   // Taxes TPS/TVQ (source de vérité côté serveur) : par ligne selon

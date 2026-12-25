@@ -432,3 +432,24 @@ ALTER TABLE merchants ALTER COLUMN commission_pct SET DEFAULT 10.00;
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(8,2);
+
+-- Informations complètes du commerce après approbation (Riad,
+-- 2026-12-24) : un commerce approuvé doit fournir ses informations
+-- légales, TPS/TVQ et coordonnées bancaires avant d'être visible
+-- publiquement et de recevoir des commandes. Le numéro de compte
+-- bancaire n'est JAMAIS stocké ni renvoyé en clair : seul le texte
+-- chiffré (AES-256-GCM, voir merchants.js) et les 4 derniers
+-- chiffres (affichage masqué) vivent en base.
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS legal_name TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS neq TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS gst_number TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS qst_number TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS billing_address TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS responsible_name TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS billing_email TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_account_holder TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_institution TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_transit TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_account_last4 TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_account_ciphertext TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS profile_completed_at TEXT;
