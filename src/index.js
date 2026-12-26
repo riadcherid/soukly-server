@@ -19,6 +19,7 @@ import { reportsRouter } from './reports.js';
 import { statsRouter } from './stats.js';
 import { messagesRouter } from './messages.js';
 import { merchantsRouter, adminMerchantsRouter } from './merchants.js';
+import { authV2Router, adminAccountsRouter } from './auth-v2.js';
 
 await initSchema();
 
@@ -56,7 +57,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.7.19' });
+  res.json({ ok: true, service: 'soukly-server', version: '0.8.0' });
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).
@@ -66,6 +67,7 @@ app.get('/privacy', (req, res) => {
 
 app.use('/api', catalogRouter);
 app.use('/api', authRouter);
+app.use('/api', authV2Router);
 app.use('/api', ordersRouter);
 app.use('/api', courierRouter);
 app.use('/api', notificationsRouter);
@@ -77,6 +79,7 @@ app.use('/api/admin', uploadRouter);
 app.use('/api/admin', reportsRouter);
 app.use('/api/admin', statsRouter);
 app.use('/api/admin', adminMerchantsRouter);
+app.use('/api/admin', adminAccountsRouter);
 app.use('/api/images', imagesRouter);
 app.use('/api', googleRouter);
 

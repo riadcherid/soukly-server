@@ -9,14 +9,29 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
+import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
 import { fetchJson } from './http.js';
 import { photoUrl } from './photos.js';
 import { emailSettingsFromStore, sendTestEmail } from './email.js';
 
 export const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
-if (!ADMIN_TOKEN) {
-  console.warn('[admin] ADMIN_TOKEN non défini — les routes /api/admin/* sont fermées (503).');
+if (!ADMIN_TOKEN && !process.env.ADMIN_EMAIL) {
+  console.warn('[admin] Ni ADMIN_TOKEN ni ADMIN_EMAIL définis — les routes /api/admin/* sont fermées (503).');
+}
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
+
+/// La connexion admin courriel + mot de passe + MFA (auth v22)
+/// est-elle configurée dans l'environnement ? (ADMIN_EMAIL +
+/// ADMIN_PASSWORD_HASH, hash bcrypt — jamais de mot de passe en
+/// clair. Un réglage `admin_auth` en base est aussi accepté par
+/// la route de connexion, voir auth-v2.js.)
+export function adminEnvConfigured(env = process.env) {
+  return Boolean(
+    String(env.ADMIN_EMAIL || '').trim() &&
+    String(env.ADMIN_PASSWORD_HASH || '').trim(),
+  );
 }
 
 function safeEqual(a, b) {
@@ -25,16 +40,32 @@ function safeEqual(a, b) {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
+/// Routes /api/admin/* : jeton historique ADMIN_TOKEN OU jeton JWT
+/// admin (auth v22, obtenu par courriel + mot de passe + code MFA,
+/// rôle 'admin', 12 h). Aucun des deux configuré = 503
+/// admin_not_configured ; jeton absent/invalide = 401.
 export function requireAdmin(req, res, next) {
-  if (!ADMIN_TOKEN) {
-    return res.status(503).json({ ok: false, error: 'admin_not_configured' });
-  }
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  if (!token || !safeEqual(token, ADMIN_TOKEN)) {
-    return res.status(401).json({ ok: false, error: 'admin_auth_required' });
+  if (token && ADMIN_TOKEN && safeEqual(token, ADMIN_TOKEN)) {
+    req.admin = { via: 'token' };
+    return next();
   }
-  return next();
+  if (token) {
+    try {
+      const payload = jwt.verify(token, JWT_SECRET);
+      if (payload.role === 'admin') {
+        req.admin = { via: 'jwt', email: payload.email || null };
+        return next();
+      }
+    } catch {
+      // Jeton illisible/expiré : refus générique ci-dessous.
+    }
+  }
+  if (!ADMIN_TOKEN && !adminEnvConfigured()) {
+    return res.status(503).json({ ok: false, error: 'admin_not_configured' });
+  }
+  return res.status(401).json({ ok: false, error: 'admin_auth_required' });
 }
 
 // --- Réglages (table `settings`, valeurs JSON) ---
@@ -212,7 +243,8 @@ adminRouter.delete('/products/:id', async (req, res) => {
 // admin, choisi par Riad, haché bcrypt dans la table `settings`
 // (clé `danger_password`). Il est exigé pour TOUTE suppression de
 // compte (un, plusieurs ou tous) — le jeton admin seul ne suffit plus.
-const DANGER_PASSWORD_MIN_LENGTH = 8;
+// 12 caractères minimum (auth v22) au changement.
+const DANGER_PASSWORD_MIN_LENGTH = 12;
 
 async function getDangerPasswordHash() {
   const stored = await getSetting('danger_password');
@@ -247,7 +279,7 @@ adminRouter.get('/danger-password', async (req, res) => {
 
 // POST /api/admin/danger-password — définir / changer le mot de passe.
 // Corps : { current_password?, new_password }. Si un mot de passe existe
-// déjà, current_password doit correspondre. Minimum 8 caractères.
+// déjà, current_password doit correspondre. Minimum 12 caractères (auth v22).
 adminRouter.post('/danger-password', async (req, res) => {
   const body = req.body || {};
   const existing = await getDangerPasswordHash();
@@ -363,7 +395,8 @@ adminRouter.delete('/customers', async (req, res) => {
 // compte et donne les identifiants au livreur. Même règle de nom
 // d'utilisateur que les clients (3 à 30 caractères, minuscules).
 const COURIER_USERNAME_REGEX = /^[a-z0-9._-]{3,30}$/;
-const COURIER_PASSWORD_MIN_LENGTH = 8;
+// 12 caractères minimum (auth v22) à la création.
+const COURIER_PASSWORD_MIN_LENGTH = 12;
 
 function publicCourierRow(row) {
   // Disponibilité : un livreur est « disponible » s'il n'a aucune
@@ -373,8 +406,14 @@ function publicCourierRow(row) {
     row.current_order_id != null ? Number(row.current_order_id) : null;
   return {
     id: row.id,
-    username: row.username,
+    username: row.username || null,
     name: row.name || row.username,
+    // Auth v22 : statut d'approbation + double vérification.
+    email: row.email || null,
+    phone: row.phone || null,
+    status: row.status || 'approuve',
+    email_verified: Boolean(row.email_verified_at),
+    phone_verified: Boolean(row.phone_verified_at),
     created_at: row.created_at,
     available: currentOrderId == null,
     current_order_id: currentOrderId,
@@ -394,7 +433,7 @@ async function courierActiveOrderId(courierId) {
 }
 
 // POST /api/admin/couriers — créer un compte livreur.
-// Corps : { username, password, name? }. Mot de passe 8 car. min.
+// Corps : { username, password, name? }. Mot de passe 12 car. min (auth v22).
 adminRouter.post('/couriers', async (req, res) => {
   const username = String(req.body?.username || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
@@ -407,10 +446,14 @@ adminRouter.post('/couriers', async (req, res) => {
   }
   const taken = await get('SELECT id FROM couriers WHERE username = $1', username);
   if (taken) return res.status(409).json({ ok: false, error: 'username_taken' });
+  // Créé par l'admin = approuvé et vérifié d'office (auth v22 ;
+  // l'inscription libre passe par /api/auth/v2/register, en
+  // attente d'approbation + double vérification).
+  const now = new Date().toISOString();
   const result = await run(
-    `INSERT INTO couriers (username, name, password_hash, created_at)
-     VALUES ($1, $2, $3, $4) RETURNING *`,
-    username, name, bcrypt.hashSync(password, 10), new Date().toISOString(),
+    `INSERT INTO couriers (username, name, password_hash, created_at, status, email_verified_at, phone_verified_at)
+     VALUES ($1, $2, $3, $4, 'approuve', $4, $4) RETURNING *`,
+    username, name, bcrypt.hashSync(password, 10), now,
   );
   return res.status(201).json({ ok: true, courier: publicCourierRow(result.rows[0]) });
 });

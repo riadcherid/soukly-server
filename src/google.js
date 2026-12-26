@@ -18,8 +18,9 @@ async function findOrCreateGoogleCustomer({ email, name }) {
   if (customer) return customer;
   const created_at = new Date().toISOString();
   const result = await run(
-    `INSERT INTO customers (name, phone, password_hash, google_email, auth_provider, created_at)
-     VALUES ($1, NULL, NULL, $2, 'google', $3) RETURNING *`,
+    // Auth v22 : courriel déjà vérifié par Google.
+    `INSERT INTO customers (name, phone, password_hash, google_email, auth_provider, created_at, email_verified_at, account_status)
+     VALUES ($1, NULL, NULL, $2, 'google', $3, $3, 'active') RETURNING *`,
     name || email.split('@')[0], email, created_at,
   );
   return result.rows[0];
@@ -38,8 +39,9 @@ async function findOrCreateAppleCustomer({ sub, email, name }) {
   const created_at = new Date().toISOString();
   const displayName = name || (email ? email.split('@')[0] : 'Client Apple');
   const result = await run(
-    `INSERT INTO customers (name, phone, password_hash, google_email, apple_sub, auth_provider, created_at)
-     VALUES ($1, NULL, NULL, $2, $3, 'apple', $4) RETURNING *`,
+    // Auth v22 : courriel déjà vérifié par Apple.
+    `INSERT INTO customers (name, phone, password_hash, google_email, apple_sub, auth_provider, created_at, email_verified_at, account_status)
+     VALUES ($1, NULL, NULL, $2, $3, 'apple', $4, $4, 'active') RETURNING *`,
     displayName, email || null, sub, created_at,
   );
   return result.rows[0];
@@ -114,6 +116,10 @@ googleRouter.post('/auth/google', async (req, res) => {
       email: info.email,
       name: info.name || [info.given_name, info.family_name].filter(Boolean).join(' '),
     });
+    if (customer.account_status === 'suspended' ||
+        customer.account_status === 'deleted') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
     return res.json({
       ok: true,
       token: signToken(customer),
@@ -160,6 +166,10 @@ googleRouter.post('/auth/apple', async (req, res) => {
       email: payload.email || null,
       name: String(req.body?.name || '').trim() || null,
     });
+    if (customer.account_status === 'suspended' ||
+        customer.account_status === 'deleted') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
     return res.json({
       ok: true,
       token: signToken(customer),

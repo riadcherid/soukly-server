@@ -34,7 +34,7 @@ comme prévu dans le plan — même schéma, il suffira de changer
 | `GET /api/catalog` | Rayons, produits, prix et dispos, inventaire du matin | — |
 | `GET /api/images/:key` | Servir une photo produit uploadée (lecture publique) | — |
 | `POST /api/admin/upload-photo` | Envoyer une photo produit (multipart, JPEG/PNG/WebP, max 5 Mo) | Admin |
-| `POST /api/auth/register` | Envoie le code de vérification par e-mail (nom d'utilisateur, téléphone, e-mail, mot de passe — les 4 obligatoires, 8 car. min ; nom complet facultatif). **Ne crée pas le compte** — voir `register/verify`. | — |
+| `POST /api/auth/register` | Envoie le code de vérification par e-mail (nom d'utilisateur, téléphone, e-mail, mot de passe — les 4 obligatoires, 12 car. min depuis l'auth v22 ; nom complet facultatif). **Ne crée pas le compte** — voir `register/verify`. | — |
 | `POST /api/auth/register/verify` | Vérifie le code reçu par e-mail, puis crée le compte (retourne `token` + `customer`, 201) | — |
 | `POST /api/auth/login` | Connexion nom d'utilisateur ou e-mail + mot de passe (repli téléphone pour les comptes anciens, voir ci-dessous) — si le mot de passe est bon et que le compte a un e-mail, envoie le code de connexion et retourne `needs_code: true` **sans jeton** ; si le compte n'a pas d'e-mail, retourne le jeton directement | — |
 | `POST /api/auth/login/verify` | Vérifie le code de connexion reçu par e-mail (retourne `token` + `customer`) | — |
@@ -42,7 +42,7 @@ comme prévu dans le plan — même schéma, il suffira de changer
 | `GET /api/auth/me` | Client connecté (nom, nom d'utilisateur, téléphone, e-mail, date d'inscription, photo, description, adresse + code postal par défaut) | Bearer (client) |
 | `PATCH /api/auth/me` | Modifier son profil : e-mail et/ou nom d'utilisateur (validés, uniques), description (200 car. max), adresse de livraison par défaut, code postal (format A1A 1A1) — une chaîne vide efface le champ | Bearer (client) |
 | `POST /api/auth/me/photo` | Photo de profil (multipart, champ `photo`, JPEG/PNG/WebP, 5 Mo max) — renvoie `photo_url` + client | Bearer (client) |
-| `POST /api/auth/change-password` | Changer son mot de passe (`current_password` + `new_password`, 6 car. min ; actuel incorrect → erreur) | Bearer (client) |
+| `POST /api/auth/change-password` | Changer son mot de passe (`current_password` + `new_password`, 12 car. min depuis l'auth v22 ; actuel incorrect → erreur) | Bearer (client) |
 | `POST /api/auth/google` | Échange du code Google côté serveur, compte par courriel vérifié | — |
 | `POST /api/auth/apple` | Vérification du jeton d'identité Apple (iOS) | — |
 | `GET /api/config/google` | Identifiant client Google public + connexion activée | — |
@@ -126,7 +126,7 @@ Frais (règles de Riad, 2026-11-14) : livraison 2,99 $ Saint-Laurent (H4L),
   le jeton est retourné directement.
 - Flux inscription : `POST /api/auth/register` valide les champs et
   les unicités exactement comme avant (nom d'utilisateur 3–30,
-  téléphone ≥ 10 chiffres, e-mail valide, **mot de passe 8 car. min**
+  téléphone ≥ 10 chiffres, e-mail valide, **mot de passe 12 car. min (auth v22)**
   — erreur `password_too_short`), puis envoie le code et retourne
   `{ok: true, code_sent: true}` (200). **Aucun compte n'est créé, aucun
   jeton n'est retourné.** `POST /api/auth/register/verify` (mêmes
@@ -385,6 +385,53 @@ elles répondent 503. Générer le jeton avec :
 Les appels vers Google, Apple et OpenAI passent par `src/http.js` avec
 un délai maximal de 15 s : un amont qui ne répond pas donne une erreur
 502 propre au lieu de bloquer la requête.
+
+## Auth v22 (2026-12-26) — double vérification par rôle
+
+Inscription et connexion par rôle (`client` | `merchant` |
+`courier`) avec **double vérification obligatoire courriel +
+téléphone**, mot de passe **12 caractères minimum** (nouvelles
+inscriptions et changements, anciens endpoints inclus ; les mots
+de passe existants restent valables), conditions obligatoires,
+doublons courriel/téléphone refusés par rôle. Erreurs
+`{ ok:false, error, message }` en français.
+
+| Route | Rôle |
+|---|---|
+| `POST /api/auth/v2/register` | Crée le compte **en attente**, envoie le code courriel (6 chiffres, 10 min), renvoie `verification_token`, `needs:['email','phone']`, `sms_available`, courriel/téléphone masqués. Corps : `role, first_name, last_name, email, phone, password, password_confirmation, terms_accepted, language` + `merchant:{name,type,address,city,description}` ou `courier:{date_of_birth,address,vehicle_type,license_number,insurance_number}`. Commerce et livreur : statut `en_attente` (approbation admin en plus). Commission commerce par défaut **12 %**. |
+| `POST /api/auth/v2/verify-email` / `resend-email` | `{verification_token, code}` — marque le courriel vérifié, renvoie `needs` restants et `activated`. Renvoi 60 s min, 5 codes/heure max. |
+| `POST /api/auth/v2/send-phone-code` / `verify-phone` / `change-phone` | Code SMS 6 chiffres. **Sans fournisseur SMS configuré : 503 `sms_not_configured`** (« La vérification par SMS arrive bientôt. Votre compte est créé mais pas encore activé. »), aucun faux code. `change-phone` corrige le numéro avant validation. |
+| `POST /api/auth/v2/login` | `{role, email, password, remember_me}` — jeton 30 jours si `remember_me`, sinon 1 jour. Compte en attente : 403 `account_pending_verification` + `verification_token` + `needs`. Commerce/livreur non approuvé : 403 `merchant_pending_approval` / `courier_pending_approval`. Suspendu : 403 `account_suspended`. Succès : `{token, account:{id,name,email,phone,email_verified,phone_verified,status}}`. |
+| `POST /api/auth/v2/forgot-password` / `reset-password` | Réponse générique toujours ; code courriel, nouveau mot de passe 12+, **toutes les sessions invalidées**, notification de sécurité par courriel. |
+| `POST /api/auth/v2/admin/login` / `admin/verify` | Admin : `ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` (bcrypt, env) ou réglage `admin_auth`, puis **code MFA par courriel**, jeton admin 12 h. Non configuré : 503 `admin_not_configured`. Aucun endpoint de création d'admin. `requireAdmin` accepte ce JWT **ou** l'ancien `ADMIN_TOKEN`. |
+| `DELETE /api/auth/me` | Suppression du compte client (anonymisation, historique commandes conservé sans identité). |
+| `POST /api/auth/logout-all` | Déconnecter partout (invalide tous les jetons). |
+| `POST /api/auth/me/change-email` (+`/verify`), `change-phone` (+`/verify`) | Changement avec code de vérification (SMS : 503 si non configuré). `PATCH /api/auth/me` accepte aussi `first_name`, `last_name`, `language`. |
+| `GET /api/admin/accounts?role=` | Clients/commerces/livreurs avec statuts de vérification. |
+| `PATCH /api/admin/accounts/:role/:id` | `{suspended:true/false}` ou `{status}` (approuver/refuser commerce et livreur). Suspendre invalide les sessions. |
+| `GET /api/admin/security-events` | Événements de sécurité (inscription, vérifications, connexions, réinitialisations, suspensions) — jamais de secret ni de code. |
+
+Activation : client actif seulement après les deux vérifications ;
+commerce visible/commandes seulement approuvé + profil complet +
+double vérification + non suspendu ; livreur seulement approuvé +
+double vérification. **Comptes existants avant la v22 : marqués
+vérifiés (et livreurs approuvés) à la migration, une seule fois**
+(marqueur `schema_migrations`) — aucun compte en service ne casse.
+
+Codes : table générique `auth_verification_codes`, seul le hash
+SHA-256 est stocké, 10 minutes, usage unique, 5 essais max,
+renvoi 60 s, 5/heure par destination + but, jamais dans les
+journaux. Sessions : `session_version` par compte, porté par le
+JWT (`sv`) ; réinitialisation, déconnexion partout et suspension
+l'incrémentent. Les anciens JWT sans `sv` comptent comme version 0
+(acceptés jusqu'à la première invalidation).
+
+Variables à configurer sur Render (voir `.env.example`, jamais de
+vrai secret dans le code) : `ADMIN_EMAIL`, `ADMIN_PASSWORD_HASH`
+(hash bcrypt), et pour le SMS `SMS_PROVIDER=twilio|vonage|brevo`
+avec ses clés (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`,
+`TWILIO_FROM_NUMBER` ; `VONAGE_API_KEY`, `VONAGE_API_SECRET`,
+`VONAGE_FROM` ; `BREVO_API_KEY`, `BREVO_SMS_SENDER`).
 
 ## Données migrées
 

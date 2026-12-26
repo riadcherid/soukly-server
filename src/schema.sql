@@ -482,3 +482,162 @@ BEGIN
       CHECK (payment_method IN ('cash', 'debit'));
   END IF;
 END $$;
+
+-- Auth v22 (demande de Riad, 2026-12-26) : double vérification
+-- courriel + téléphone pour les trois rôles (client, commerce,
+-- livreur), mot de passe 12 caractères min, sessions invalidables
+-- (session_version), admin courriel + mot de passe + MFA courriel,
+-- événements de sécurité. Idempotent, rejoué à chaque démarrage.
+--
+-- « Grandfather » : les comptes existants au premier démarrage de
+-- cette migration sont marqués vérifiés (courriel + téléphone) et
+-- les livreurs existants approuvés, pour ne casser aucun compte en
+-- service. Le marqueur schema_migrations garantit que ce
+-- remplissage ne se rejoue JAMAIS : un compte créé ensuite en
+-- attente de vérification ne sera pas « vérifié » par un
+-- redémarrage.
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  key TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+
+-- Clients : identité décomposée, langue, conditions acceptées,
+-- double vérification, statut du compte, version de session.
+-- account_status : pending_verification | active | suspended |
+-- deleted. Défaut 'active' pour que les anciens chemins de
+-- création (inscription v1 déjà vérifiée par courriel,
+-- Google/Apple) restent fonctionnels ; l'inscription v2 pose
+-- explicitement 'pending_verification'.
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS first_name TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_name TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS language TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS terms_accepted_at TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS email_verified_at TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS phone_verified_at TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'customers_account_status_check'
+  ) THEN
+    ALTER TABLE customers
+      ADD CONSTRAINT customers_account_status_check
+      CHECK (account_status IN ('pending_verification', 'active', 'suspended', 'deleted'));
+  END IF;
+END $$;
+
+-- Commerces : double vérification, suspension, version de session,
+-- langue et conditions acceptées (inscription v2).
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS email_verified_at TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS phone_verified_at TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS suspended_at TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS language TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS terms_accepted_at TEXT;
+
+-- Livreurs : inscription v2 complète (identité, naissance, adresse,
+-- véhicule, permis, assurance, photo) + double vérification +
+-- statut d'approbation (en_attente | approuve | refuse |
+-- suspendu). Le nom d'utilisateur devient facultatif : les
+-- livreurs v2 se connectent par courriel, les anciens (créés par
+-- l'admin) gardent leur nom d'utilisateur.
+ALTER TABLE couriers ALTER COLUMN username DROP NOT NULL;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS phone TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS first_name TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS last_name TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS date_of_birth TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS address TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS vehicle_type TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS license_number TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS insurance_number TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS photo_key TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'en_attente';
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS email_verified_at TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS phone_verified_at TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS terms_accepted_at TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS language TEXT;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'couriers_status_check'
+  ) THEN
+    ALTER TABLE couriers
+      ADD CONSTRAINT couriers_status_check
+      CHECK (status IN ('en_attente', 'approuve', 'refuse', 'suspendu'));
+  END IF;
+END $$;
+-- Courriel / téléphone livreur uniques quand ils sont présents
+-- (les anciens livreurs n'en ont pas : NULL n'entre pas en conflit).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_couriers_email_unique
+  ON couriers (email) WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_couriers_phone_unique
+  ON couriers (phone) WHERE phone IS NOT NULL;
+
+-- Codes de vérification génériques (auth v22) : courriel et SMS,
+-- inscription / réinitialisation / MFA admin / changement de
+-- courriel ou de téléphone. Seul le hash SHA-256 du code est
+-- stocké, jamais le code en clair, jamais dans les journaux.
+-- Code valable 10 minutes, usage unique, 5 essais max ; renvoi
+-- 60 s min, 5 codes/heure max par destination + but (appliqué
+-- dans src/auth-v2.js). L'ancienne table email_verification_codes
+-- reste pour les anciens endpoints.
+CREATE TABLE IF NOT EXISTS auth_verification_codes (
+  id SERIAL PRIMARY KEY,
+  channel TEXT NOT NULL CHECK (channel IN ('email', 'sms')),
+  purpose TEXT NOT NULL,
+  role TEXT,
+  account_id INTEGER,
+  destination TEXT NOT NULL,
+  destination_hash TEXT,
+  code_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_avc_destination_purpose_created
+  ON auth_verification_codes (destination, purpose, created_at);
+CREATE INDEX IF NOT EXISTS idx_avc_role_account_purpose
+  ON auth_verification_codes (role, account_id, purpose, channel);
+
+-- Événements de sécurité (auth v22) : inscription, vérifications,
+-- connexions réussies/échouées, réinitialisations, suspensions,
+-- suppressions. metadata ne contient jamais de secret ni de code.
+CREATE TABLE IF NOT EXISTS security_events (
+  id SERIAL PRIMARY KEY,
+  role TEXT,
+  account_id INTEGER,
+  event TEXT NOT NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_security_events_created
+  ON security_events (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_role_account
+  ON security_events (role, account_id, created_at DESC);
+
+-- Grandfather (une seule fois, voir en-tête) : comptes existants
+-- marqués vérifiés à leur date de création, livreurs existants
+-- approuvés. Les clients gardent account_status 'active' (défaut).
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM schema_migrations WHERE key = 'auth_v22_grandfather'
+  ) THEN
+    UPDATE customers
+       SET email_verified_at = COALESCE(email_verified_at, created_at),
+           phone_verified_at = COALESCE(phone_verified_at, created_at);
+    UPDATE merchants
+       SET email_verified_at = COALESCE(email_verified_at, created_at),
+           phone_verified_at = COALESCE(phone_verified_at, created_at);
+    UPDATE couriers
+       SET status = 'approuve',
+           email_verified_at = COALESCE(email_verified_at, created_at),
+           phone_verified_at = COALESCE(phone_verified_at, created_at);
+    INSERT INTO schema_migrations (key, applied_at)
+    VALUES ('auth_v22_grandfather', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
+  END IF;
+END $$;

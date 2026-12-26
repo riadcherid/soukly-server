@@ -71,6 +71,19 @@ export function hashCode(code) {
   return crypto.createHash('sha256').update(String(code)).digest('hex');
 }
 
+/// Version de session (auth v22) : chaque JWT porte `sv`, comparé à
+/// `session_version` du compte. Réinitialiser le mot de passe,
+/// « déconnecter partout » ou suspendre incrémente la version et
+/// invalide tous les anciens jetons. Les JWT émis avant la v22
+/// n'ont pas de `sv` : ils comptent comme version 0, donc acceptés
+/// tant que le compte est encore à la version 0, refusés dès la
+/// première invalidation.
+export function sessionVersionMatches(payload, row) {
+  const tokenVersion = Number(payload?.sv ?? 0);
+  const accountVersion = Number(row?.session_version ?? 0);
+  return Number.isInteger(tokenVersion) && tokenVersion === accountVersion;
+}
+
 /// « r***@gmail.com » — l'e-mail masqué renvoyé au client quand un
 /// code de connexion est demandé (on ne montre jamais l'adresse entière
 /// à quelqu'un qui ne ferait que deviner l'identifiant).

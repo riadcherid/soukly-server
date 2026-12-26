@@ -23,10 +23,12 @@ import {
   notifyDropoff,
   notifyOrderStatusChange,
 } from './notifications.js';
+import { sessionVersionMatches } from './verification.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const JWT_EXPIRES_IN = '30d';
-const PASSWORD_MIN_LENGTH = 8;
+// 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
+export const PASSWORD_MIN_LENGTH = 12;
 
 function normalizeUsername(username) {
   return String(username || '').trim().toLowerCase();
@@ -34,20 +36,39 @@ function normalizeUsername(username) {
 
 const USERNAME_REGEX = /^[a-z0-9._-]{3,30}$/;
 
-function publicCourier(row) {
+export function publicCourier(row) {
   return {
     id: row.id,
-    username: row.username,
+    username: row.username || null,
     name: row.name || row.username,
+    // Auth v22 : identité, statut d'approbation, double
+    // vérification. Les anciens livreurs (créés par l'admin) sont
+    // approuvés et vérifiés depuis la migration.
+    first_name: row.first_name || null,
+    last_name: row.last_name || null,
+    email: row.email || null,
+    phone: row.phone || null,
+    vehicle_type: row.vehicle_type || null,
+    status: row.status || 'approuve',
+    email_verified: Boolean(row.email_verified_at),
+    phone_verified: Boolean(row.phone_verified_at),
+    language: row.language || null,
     created_at: row.created_at,
   };
 }
 
-function signCourierToken(courier) {
+/// Jeton livreur : `role` + `sv` (version de session, auth v22).
+/// Durée par défaut 30 jours ; la connexion v2 passe 1 jour sans
+/// « se souvenir de moi ».
+export function signCourierToken(courier, expiresIn = JWT_EXPIRES_IN) {
   return jwt.sign(
-    { courier_id: courier.id },
+    {
+      courier_id: courier.id,
+      role: 'courier',
+      sv: Number(courier.session_version ?? 0),
+    },
     JWT_SECRET,
-    { expiresIn: JWT_EXPIRES_IN },
+    { expiresIn },
   );
 }
 
@@ -63,8 +84,20 @@ export async function requireCourier(req, res, next) {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
     }
     const courier = await get('SELECT * FROM couriers WHERE id = $1', payload.courier_id);
-    if (!courier) {
+    if (!courier || !sessionVersionMatches(payload, courier)) {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
+    }
+    // Auth v22 : livraisons seulement si approuvé (les anciens
+    // livreurs sont approuvés depuis la migration ; status absent
+    // = ancien compte, traité comme approuvé).
+    if (courier.status === 'suspendu') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
+    if (courier.status === 'en_attente') {
+      return res.status(403).json({ ok: false, error: 'courier_pending_approval' });
+    }
+    if (courier.status === 'refuse') {
+      return res.status(403).json({ ok: false, error: 'courier_refused' });
     }
     req.courier = courier;
     return next();
@@ -97,6 +130,15 @@ courierRouter.post('/courier/login', async (req, res) => {
   );
   if (!courier || !bcrypt.compareSync(password, courier.password_hash)) {
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
+  }
+  if (courier.status === 'suspendu') {
+    return res.status(403).json({ ok: false, error: 'account_suspended' });
+  }
+  if (courier.status === 'en_attente') {
+    return res.status(403).json({ ok: false, error: 'courier_pending_approval' });
+  }
+  if (courier.status === 'refuse') {
+    return res.status(403).json({ ok: false, error: 'courier_refused' });
   }
   return res.json({
     ok: true,

@@ -40,11 +40,13 @@ import {
   isLoginBlocked,
   recordLoginFailure,
   resetLoginFailures,
+  sessionVersionMatches,
 } from './verification.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const JWT_EXPIRES_IN = '30d';
-const PASSWORD_MIN_LENGTH = 8;
+// 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
+export const PASSWORD_MIN_LENGTH = 12;
 
 export const MERCHANT_TYPES = ['marche', 'fast_food', 'boucherie', 'patisserie'];
 export const MERCHANT_STATUSES = ['en_attente', 'approuve', 'refuse'];
@@ -98,6 +100,17 @@ export const MERCHANT_PROFILE_COMPLETE_SQL = `(
   AND COALESCE(bank_transit, '') <> ''
   AND COALESCE(bank_account_ciphertext, '') <> ''
   AND COALESCE(bank_account_last4, '') <> ''
+)`;
+
+/// Fragment SQL « double vérification faite et non suspendu »
+/// (auth v22) : un commerce n'est visible publiquement et ne
+/// reçoit des commandes que s'il est approuvé, au profil complet,
+/// courriel ET téléphone vérifiés, et non suspendu. Les commerces
+/// existants avant la v22 sont marqués vérifiés à la migration
+/// (grandfather, voir schema.sql).
+export const MERCHANT_VERIFIED_SQL = `(
+  email_verified_at IS NOT NULL AND phone_verified_at IS NOT NULL
+  AND suspended_at IS NULL
 )`;
 
 // Chiffrement du numéro de compte : AES-256-GCM, clé dérivée par
@@ -313,6 +326,11 @@ export function adminMerchant(row) {
       ? `••••${row.bank_account_last4}`
       : null,
     profile_completed_at: row.profile_completed_at || null,
+    // Auth v22 : double vérification + suspension.
+    email_verified: Boolean(row.email_verified_at),
+    phone_verified: Boolean(row.phone_verified_at),
+    suspended: Boolean(row.suspended_at),
+    suspended_at: row.suspended_at || null,
     updated_at: row.updated_at,
   };
 }
@@ -578,10 +596,19 @@ export function validateMerchantSettingsUpdate(body) {
   return { updates };
 }
 
-function signMerchantToken(merchant) {
-  return jwt.sign({ merchant_id: merchant.id }, JWT_SECRET, {
-    expiresIn: JWT_EXPIRES_IN,
-  });
+/// Jeton commerce : `role` + `sv` (version de session, auth v22).
+/// Durée par défaut 30 jours ; la connexion v2 passe 1 jour sans
+/// « se souvenir de moi ».
+export function signMerchantToken(merchant, expiresIn = JWT_EXPIRES_IN) {
+  return jwt.sign(
+    {
+      merchant_id: merchant.id,
+      role: 'merchant',
+      sv: Number(merchant.session_version ?? 0),
+    },
+    JWT_SECRET,
+    { expiresIn },
+  );
 }
 
 export async function requireMerchant(req, res, next) {
@@ -599,7 +626,13 @@ export async function requireMerchant(req, res, next) {
       'SELECT * FROM merchants WHERE id = $1',
       payload.merchant_id,
     );
-    if (!merchant || merchant.status !== 'approuve') {
+    if (!merchant || !sessionVersionMatches(payload, merchant)) {
+      return res.status(401).json({ ok: false, error: 'auth_invalid' });
+    }
+    if (merchant.suspended_at) {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
+    if (merchant.status !== 'approuve') {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
     }
     req.merchant = merchant;
@@ -675,6 +708,9 @@ merchantsRouter.post('/merchants/login', async (req, res) => {
   }
   if (merchant.status === 'refuse') {
     return res.status(403).json({ ok: false, error: 'merchant_refused' });
+  }
+  if (merchant.suspended_at) {
+    return res.status(403).json({ ok: false, error: 'account_suspended' });
   }
   return res.json({
     ok: true,
@@ -942,7 +978,11 @@ merchantsRouter.get('/merchants', async (req, res) => {
   if (type && !MERCHANT_TYPES.includes(type)) {
     return res.status(400).json({ ok: false, error: 'type_invalid' });
   }
-  const clauses = [`status = 'approuve'`, MERCHANT_PROFILE_COMPLETE_SQL];
+  const clauses = [
+    `status = 'approuve'`,
+    MERCHANT_PROFILE_COMPLETE_SQL,
+    MERCHANT_VERIFIED_SQL,
+  ];
   const params = [];
   if (city) {
     params.push(city);
@@ -970,7 +1010,8 @@ merchantsRouter.get('/merchants/:id', async (req, res) => {
   }
   const merchant = await get(
     `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'
-        AND ${MERCHANT_PROFILE_COMPLETE_SQL}`,
+        AND ${MERCHANT_PROFILE_COMPLETE_SQL}
+        AND ${MERCHANT_VERIFIED_SQL}`,
     id,
   );
   if (!merchant) {
@@ -997,7 +1038,8 @@ merchantsRouter.post('/merchants/:id/delivery-quote', async (req, res) => {
   const merchant = Number.isInteger(id) && id > 0
     ? await get(
         `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'
-        AND ${MERCHANT_PROFILE_COMPLETE_SQL}`,
+        AND ${MERCHANT_PROFILE_COMPLETE_SQL}
+        AND ${MERCHANT_VERIFIED_SQL}`,
         id,
       )
     : null;

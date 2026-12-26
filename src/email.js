@@ -208,20 +208,42 @@ export function buildReceiptEmail({ order, items, customerName }) {
 }
 
 /// Construit l'e-mail de vérification (code à 6 chiffres, en français).
-/// `purpose` : 'register' (création du compte) ou 'login' (connexion).
+/// `purpose` : 'register' (création du compte), 'login' (connexion),
+/// 'reset' (mot de passe oublié, auth v22), 'admin_mfa' (connexion
+/// administrateur), 'change_email' (nouvelle adresse courriel).
 /// Le code n'apparaît qu'ici, dans le message envoyé au client — jamais
 /// dans les journaux ni dans les réponses de l'API.
+const VERIFICATION_EMAIL_TEXTS = {
+  register: {
+    subject: 'Soukly — Votre code de vérification',
+    intro: `Pour créer votre compte Soukly, entrez ce code dans l'appli :`,
+    warning: `Si vous n'avez pas demandé ce code, ignorez ce message.`,
+  },
+  login: {
+    subject: 'Soukly — Code de connexion',
+    intro: `Pour vous connecter à Soukly, entrez ce code dans l'appli :`,
+    warning: `Si vous n'avez pas demandé ce code, ignorez ce message et vérifiez la sécurité de votre compte.`,
+  },
+  reset: {
+    subject: 'Soukly — Réinitialisation du mot de passe',
+    intro: `Pour choisir un nouveau mot de passe Soukly, entrez ce code dans l'appli :`,
+    warning: `Si vous n'avez pas demandé ce code, ignorez ce message et vérifiez la sécurité de votre compte.`,
+  },
+  admin_mfa: {
+    subject: 'Soukly — Code de connexion administrateur',
+    intro: `Pour terminer votre connexion administrateur Soukly, entrez ce code dans l'appli :`,
+    warning: `Si vous n'avez pas demandé ce code, ignorez ce message et vérifiez la sécurité du compte administrateur.`,
+  },
+  change_email: {
+    subject: 'Soukly — Confirmez votre nouvelle adresse courriel',
+    intro: `Pour confirmer cette adresse courriel sur votre compte Soukly, entrez ce code dans l'appli :`,
+    warning: `Si vous n'avez pas demandé ce code, ignorez ce message.`,
+  },
+};
+
 export function buildVerificationCodeEmail({ purpose, code }) {
-  const isRegister = purpose === 'register';
-  const subject = isRegister
-    ? 'Soukly — Votre code de vérification'
-    : 'Soukly — Code de connexion';
-  const intro = isRegister
-    ? `Pour créer votre compte Soukly, entrez ce code dans l'appli :`
-    : `Pour vous connecter à Soukly, entrez ce code dans l'appli :`;
-  const warning = isRegister
-    ? `Si vous n'avez pas demandé ce code, ignorez ce message.`
-    : `Si vous n'avez pas demandé ce code, ignorez ce message et vérifiez la sécurité de votre compte.`;
+  const { subject, intro, warning } =
+    VERIFICATION_EMAIL_TEXTS[purpose] || VERIFICATION_EMAIL_TEXTS.register;
   const textLines = [
     `Soukly — Votre marché partout`,
     ``,
@@ -279,6 +301,52 @@ async function readStoredEmailSettings() {
 export async function getEmailSettings() {
   const stored = await readStoredEmailSettings();
   return emailSettingsFromStore(stored);
+}
+
+/// Un e-mail peut-il partir avec ces réglages ? Via Brevo, seul
+/// l'expéditeur est requis (la clé fait foi) ; via Gmail SMTP, le
+/// mot de passe d'application l'est aussi. Le transport JSON de dev
+/// (EMAIL_TEST_TRANSPORT=json) ne touche aucun serveur : toujours
+/// « configuré ». Même règle que verification.js / sendTestEmail.
+export function isEmailConfigured(settings) {
+  if (process.env.EMAIL_TEST_TRANSPORT === 'json') return true;
+  if (settings?.brevo_api_key) return Boolean(settings.smtp_user);
+  return Boolean(settings?.smtp_user && settings?.smtp_app_password);
+}
+
+/// Notification de sécurité (auth v22) : mot de passe réinitialisé,
+/// courriel/téléphone modifié. Aucun code, aucun secret — juste
+/// l'avis, pour que le titulaire réagisse si ce n'était pas lui.
+export function buildSecurityNotificationEmail({ event }) {
+  const lines = {
+    password_reset: `Le mot de passe de votre compte Soukly vient d'être réinitialisé. Toutes vos sessions ont été fermées.`,
+    email_changed: `L'adresse courriel de votre compte Soukly vient d'être modifiée.`,
+    phone_changed: `Le numéro de téléphone de votre compte Soukly vient d'être modifié.`,
+  };
+  const detail = lines[event] || `Une modification de sécurité a eu lieu sur votre compte Soukly.`;
+  const text = [
+    `Soukly — Votre marché partout`,
+    ``,
+    `Bonjour,`,
+    ``,
+    detail,
+    `Si ce n'était pas vous, contactez-nous immédiatement et changez votre mot de passe.`,
+    ``,
+    `À bientôt chez Soukly !`,
+  ].join('\n');
+  const html = `
+  <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;color:#222;">
+    <div style="background:#D32F2F;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
+      <div style="font-size:24px;font-weight:bold;">Soukly</div>
+      <div style="font-size:14px;">Votre marché partout</div>
+    </div>
+    <div style="border:1px solid #eee;border-top:none;padding:20px;border-radius:0 0 8px 8px;">
+      <p style="margin:0 0 16px;">Bonjour,</p>
+      <p style="margin:0 0 16px;">${escapeHtml(detail)}</p>
+      <p style="margin:0;color:#555;">Si ce n'était pas vous, contactez-nous immédiatement et changez votre mot de passe.</p>
+    </div>
+  </div>`;
+  return { subject: 'Soukly — Avis de sécurité', text, html };
 }
 
 /// Transport nodemailer : vrai Gmail SMTP, sauf en dev local avec

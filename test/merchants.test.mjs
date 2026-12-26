@@ -17,7 +17,7 @@ const validBody = {
   city: 'Laval',
   phone: '514-555-0100',
   email: 'Test@Exemple.ca',
-  password: 'motdepasse1',
+  password: 'motdepasse123',
   opening_hours: 'Lun–Dim 8 h à 22 h',
   delivery_radius_km: 8,
 };

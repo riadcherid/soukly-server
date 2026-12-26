@@ -16,6 +16,7 @@ import {
   recordLoginFailure,
   requestVerificationCode,
   resetLoginFailures,
+  sessionVersionMatches,
   verifyCode,
 } from './verification.js';
 
@@ -25,9 +26,10 @@ if (!process.env.JWT_SECRET) {
 }
 const JWT_EXPIRES_IN = '30d';
 
-// Mot de passe des nouveaux comptes : 8 caractères minimum
-// (vérification par e-mail, sécurité maximale).
-const PASSWORD_MIN_LENGTH = 8;
+// Mot de passe des nouveaux comptes et des changements : 12
+// caractères minimum (auth v22, 2026-12-26 ; les mots de passe
+// existants plus courts restent valables à la connexion).
+export const PASSWORD_MIN_LENGTH = 12;
 
 function normalizePhone(phone) {
   return String(phone || '').replace(/\D/g, '');
@@ -58,6 +60,14 @@ function publicCustomer(row) {
     // `google_email` (compte Google / Apple).
     email: row.email || row.google_email || null,
     created_at: row.created_at || null,
+    // Auth v22 : identité décomposée, langue, double vérification,
+    // statut du compte (pending_verification | active | suspended).
+    first_name: row.first_name || null,
+    last_name: row.last_name || null,
+    language: row.language || null,
+    email_verified: Boolean(row.email_verified_at),
+    phone_verified: Boolean(row.phone_verified_at),
+    account_status: row.account_status || 'active',
     photo_url: photoUrl(row.photo_key),
     bio: row.bio || null,
     address: row.address || null,
@@ -67,11 +77,19 @@ function publicCustomer(row) {
 
 export { publicCustomer };
 
-function signToken(customer) {
+/// Jeton client : `role` + `sv` (version de session, auth v22 —
+/// voir sessionVersionMatches). Durée par défaut 30 jours ;
+/// la connexion v2 passe 1 jour sans « se souvenir de moi ».
+function signToken(customer, expiresIn = JWT_EXPIRES_IN) {
   return jwt.sign(
-    { customer_id: customer.id, phone: customer.phone },
+    {
+      customer_id: customer.id,
+      phone: customer.phone,
+      role: 'client',
+      sv: Number(customer.session_version ?? 0),
+    },
     JWT_SECRET,
-    { expiresIn: JWT_EXPIRES_IN },
+    { expiresIn },
   );
 }
 
@@ -86,8 +104,15 @@ export async function requireAuth(req, res, next) {
   try {
     const payload = jwt.verify(token, JWT_SECRET);
     const customer = await get('SELECT * FROM customers WHERE id = $1', payload.customer_id);
-    if (!customer) {
+    if (!customer || !sessionVersionMatches(payload, customer)) {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
+    }
+    if (customer.account_status === 'suspended' ||
+        customer.account_status === 'deleted') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
+    if (customer.account_status === 'pending_verification') {
+      return res.status(403).json({ ok: false, error: 'account_pending_verification' });
     }
     req.customer = customer;
     return next();
@@ -113,7 +138,7 @@ function registrationFields(body) {
 
 /// Validation des champs d'inscription : renvoie le code d'erreur ou
 /// null quand tout est valide (mêmes règles qu'avant, sauf le mot de
-/// passe : 8 caractères minimum désormais).
+/// passe : 12 caractères minimum depuis l'auth v22).
 function registrationFieldError({ username, phone, email, password }) {
   if (!isValidUsername(username)) return 'username_invalid';
   if (phone.length < 10) return 'phone_invalid';
@@ -235,8 +260,8 @@ authRouter.post('/auth/register/verify', async (req, res) => {
   const password_hash = bcrypt.hashSync(fields.password, 10);
   const created_at = new Date().toISOString();
   const result = await run(
-    `INSERT INTO customers (name, username, phone, email, password_hash, auth_provider, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    `INSERT INTO customers (name, username, phone, email, password_hash, auth_provider, created_at, email_verified_at, account_status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'active') RETURNING *`,
     fields.name,
     fields.username,
     fields.phone,
@@ -370,6 +395,13 @@ authRouter.patch('/auth/me', requireAuth, async (req, res) => {
     }
     updates.email = email;
     addSet('email', email);
+    // Auth v22 : une nouvelle adresse n'est pas vérifiée tant que
+    // le code n'est pas confirmé (POST /auth/me/change-email).
+    // L'ancien client continue de fonctionner (compte actif) ; la
+    // connexion v2 demandera la vérification du nouveau courriel.
+    if (email !== (req.customer.email || null)) {
+      addSet('email_verified_at', null);
+    }
   }
   if (req.body?.username !== undefined) {
     const username = normalizeUsername(req.body.username);
@@ -421,6 +453,43 @@ authRouter.patch('/auth/me', requireAuth, async (req, res) => {
     addSet('postal_code', postal || null);
   }
 
+  // Prénom / nom / langue (auth v22). Quand prénom ou nom change,
+  // le nom affiché (`name`) est recomposé des deux.
+  let firstName = req.customer.first_name || null;
+  let lastName = req.customer.last_name || null;
+  let nameTouched = false;
+  if (req.body?.first_name !== undefined) {
+    firstName = String(req.body.first_name || '').trim() || null;
+    if (firstName && firstName.length > 80) {
+      return res.status(400).json({ ok: false, error: 'name_too_long' });
+    }
+    updates.first_name = firstName;
+    addSet('first_name', firstName);
+    nameTouched = true;
+  }
+  if (req.body?.last_name !== undefined) {
+    lastName = String(req.body.last_name || '').trim() || null;
+    if (lastName && lastName.length > 80) {
+      return res.status(400).json({ ok: false, error: 'name_too_long' });
+    }
+    updates.last_name = lastName;
+    addSet('last_name', lastName);
+    nameTouched = true;
+  }
+  if (nameTouched && (firstName || lastName)) {
+    const fullName = [firstName, lastName].filter(Boolean).join(' ');
+    updates.name = fullName;
+    addSet('name', fullName);
+  }
+  if (req.body?.language !== undefined) {
+    const language = String(req.body.language || '').trim().toLowerCase();
+    if (!['fr', 'en', 'ar'].includes(language)) {
+      return res.status(400).json({ ok: false, error: 'language_invalid' });
+    }
+    updates.language = language;
+    addSet('language', language);
+  }
+
   if (setClauses.length === 0) {
     return res.status(400).json({ ok: false, error: 'nothing_to_update' });
   }
@@ -461,7 +530,7 @@ authRouter.post('/auth/me/photo', requireAuth, (req, res) => {
 // POST /api/auth/change-password — changer son mot de passe (JWT
 // client). Le mot de passe actuel doit être correct, sinon erreur
 // générique ; le nouveau respecte la même longueur minimale qu'à
-// l'inscription (8 caractères).
+// l'inscription (12 caractères depuis l'auth v22).
 authRouter.post('/auth/change-password', requireAuth, async (req, res) => {
   const currentPassword = String(req.body?.current_password || '');
   const newPassword = String(req.body?.new_password || '');

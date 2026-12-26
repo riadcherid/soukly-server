@@ -431,7 +431,13 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     if (
       !merchant ||
       merchant.status !== 'approuve' ||
-      !isMerchantProfileComplete(merchant)
+      !isMerchantProfileComplete(merchant) ||
+      // Auth v22 : double vérification courriel + téléphone et
+      // non suspendu (les commerces d'avant la v22 sont marqués
+      // vérifiés à la migration).
+      !merchant.email_verified_at ||
+      !merchant.phone_verified_at ||
+      merchant.suspended_at
     ) {
       return res.status(400).json({ ok: false, error: 'merchant_unavailable' });
     }
