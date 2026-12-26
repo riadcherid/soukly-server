@@ -402,7 +402,7 @@ CREATE TABLE IF NOT EXISTS merchants (
   halal_verified BOOLEAN NOT NULL DEFAULT FALSE,
   status TEXT NOT NULL DEFAULT 'en_attente'
     CHECK (status IN ('en_attente', 'approuve', 'refuse')),
-  commission_pct NUMERIC(5,2) NOT NULL DEFAULT 10.00,
+  commission_pct NUMERIC(5,2) NOT NULL DEFAULT 12.00,
   opening_hours TEXT,
   delivery_radius_km NUMERIC(6,2),
   created_at TEXT NOT NULL,
@@ -421,9 +421,10 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_id INTEGER
 CREATE INDEX IF NOT EXISTS idx_products_merchant ON products(merchant_id);
 CREATE INDEX IF NOT EXISTS idx_orders_merchant ON orders(merchant_id);
 
--- Commission 10 % pour chaque commerce (Riad, 2026-12-24),
+-- Commission 12 % pour chaque commerce (Riad, 2026-12-26 ;
+-- remplace les 10 % du 2026-12-24, sans effet rétroactif),
 -- modifiable par l'admin commerce par commerce.
-ALTER TABLE merchants ALTER COLUMN commission_pct SET DEFAULT 10.00;
+ALTER TABLE merchants ALTER COLUMN commission_pct SET DEFAULT 12.00;
 
 -- Frais de livraison selon la distance commerce → client (Riad,
 -- 2026-12-24) : position du commerce + distance figée sur la

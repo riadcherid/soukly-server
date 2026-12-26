@@ -221,7 +221,7 @@ test('vue admin/commerce : banque masquée, jamais le compte complet', () => {
     id: 2, name: 'Marché Test', type: 'marche', description: '',
     address: '1 rue A', city: 'Laval', phone: '5145550100',
     email: 'test@exemple.ca', password_hash: '$2a$10$hash',
-    halal_verified: true, status: 'approuve', commission_pct: '10.00',
+    halal_verified: true, status: 'approuve', commission_pct: '12.00',
     opening_hours: null, delivery_radius_km: null,
     created_at: '2026-12-24T00:00:00.000Z',
     updated_at: '2026-12-24T00:00:00.000Z',
