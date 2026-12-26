@@ -454,3 +454,31 @@ ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_transit TEXT;
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_account_last4 TEXT;
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS bank_account_ciphertext TEXT;
 ALTER TABLE merchants ADD COLUMN IF NOT EXISTS profile_completed_at TEXT;
+
+-- Marketplace étape 2 (idempotentes, rejouées à chaque démarrage) :
+-- espace commerce (produits, réglages, commandes par commerce).
+-- Ouverture / temps de préparation du commerce ; sur la commande :
+-- commission figée au moment de l'achat (pct + cents, NULL pour les
+-- commandes historiques sans commerce), mode de paiement à la
+-- livraison (cash | debit, défaut cash — les anciennes commandes
+-- étaient payées comptant à la réception), motif de refus du
+-- commerce et horodatage d'acceptation. Le statut reste
+-- orders.status (recue / en_preparation / prete / en_livraison /
+-- terminee / annulee), inchangé pour l'admin et le livreur.
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS is_open BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS prep_time_minutes INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS commission_pct NUMERIC(5,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS commission_cents INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'cash';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refusal_reason TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS accepted_at TEXT;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'orders_payment_method_check'
+  ) THEN
+    ALTER TABLE orders
+      ADD CONSTRAINT orders_payment_method_check
+      CHECK (payment_method IN ('cash', 'debit'));
+  END IF;
+END $$;

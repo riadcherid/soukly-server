@@ -1,0 +1,278 @@
+// Tests marketplace étape 2 (espace commerce) : validation pure
+// produits/réglages, commission, paiement, transitions de statut.
+// Sans base, comme merchants.test.mjs ; l'isolation entre
+// commerces (404 croisés) est portée par les requêtes bornées à
+// merchant_id et vérifiée en intégration manuelle sur Postgres.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  merchantProduct,
+  publicMerchant,
+  validateMerchantProductInput,
+  validateMerchantSettingsUpdate,
+} from '../src/merchants.js';
+import {
+  computeCommissionCents,
+  validateMerchantOrderTransition,
+  validatePaymentMethod,
+} from '../src/orders.js';
+
+test('produit valide : défauts, unité déduite, merchant_id ignoré', () => {
+  const { error, fields } = validateMerchantProductInput({
+    name: '  Pizza halal  ',
+    category_key: 'restauration',
+    price_cents: 1499,
+    prepared: true,
+    // Tentatives d'injection : doivent être ignorées.
+    merchant_id: 999,
+    purchase_price_cents: 1,
+    tax_exempt: true,
+    deposit_cents: 500,
+  });
+  assert.equal(error, undefined);
+  assert.equal(fields.name, 'Pizza halal');
+  assert.equal(fields.price_unit, 'piece');
+  assert.equal(fields.sold_by_weight, false);
+  assert.equal(fields.unit, 'la pièce');
+  assert.equal(fields.available, true);
+  assert.equal(fields.prepared, true);
+  assert.equal('merchant_id' in fields, false);
+  assert.equal('purchase_price_cents' in fields, false);
+  assert.equal('tax_exempt' in fields, false);
+  assert.equal('deposit_cents' in fields, false);
+});
+
+test('produit au poids : lb/kg, alias category, unité par défaut', () => {
+  const { fields } = validateMerchantProductInput({
+    name: 'Poulet entier',
+    category: 'volailles',
+    price_cents: 1100,
+    price_unit: 'kg',
+  });
+  assert.equal(fields.category_key, 'volailles');
+  assert.equal(fields.sold_by_weight, true);
+  assert.equal(fields.unit, 'le kg');
+  const legacy = validateMerchantProductInput({
+    name: 'Bœuf haché',
+    category_key: 'viandes-halal',
+    price_cents: 1500,
+    sold_by_weight: true,
+  });
+  assert.equal(legacy.fields.price_unit, 'lb');
+  assert.equal(legacy.fields.sold_by_weight, true);
+});
+
+test('produit invalide : nom, prix, rayon, unité de prix, image', () => {
+  const base = { name: 'X', category_key: 'restauration', price_cents: 100 };
+  assert.equal(validateMerchantProductInput({ ...base, name: ' ' }).error, 'name_required');
+  assert.equal(validateMerchantProductInput({ ...base, category_key: '' }).error, 'category_required');
+  for (const price_cents of [0, -5, 10.5, 'abc', null, true, 1000001]) {
+    assert.equal(
+      validateMerchantProductInput({ ...base, price_cents }).error,
+      'price_invalid',
+      `price_cents=${price_cents}`,
+    );
+  }
+  assert.equal(
+    validateMerchantProductInput({ ...base, price_unit: 'douzaine' }).error,
+    'price_unit_invalid',
+  );
+  assert.equal(
+    validateMerchantProductInput({ ...base, available: 'oui' }).error,
+    'available_invalid',
+  );
+  assert.equal(
+    validateMerchantProductInput({ ...base, image_key: '../secret.png' }).error,
+    'image_key_invalid',
+  );
+  assert.equal(
+    validateMerchantProductInput({ ...base, image_key: 'pizza-1.jpg' }).error,
+    undefined,
+  );
+});
+
+test('produit PATCH partiel : un champ suffit, vide refusé', () => {
+  assert.deepEqual(
+    validateMerchantProductInput({ available: false }, { partial: true }).fields,
+    { available: false },
+  );
+  assert.equal(
+    validateMerchantProductInput({}, { partial: true }).error,
+    'nothing_to_update',
+  );
+  assert.equal(
+    validateMerchantProductInput({ merchant_id: 2 }, { partial: true }).error,
+    'nothing_to_update',
+  );
+  assert.equal(
+    validateMerchantProductInput({ price_cents: 0 }, { partial: true }).error,
+    'price_invalid',
+  );
+});
+
+test('sérialiseur produit commerce : category + category_key, photo', () => {
+  const product = merchantProduct({
+    id: 7, merchant_id: 3, name: 'Tacos', description: '',
+    category_key: 'restauration', unit: 'la pièce', price_cents: 1299,
+    price_unit: 'piece', sold_by_weight: false, prepared: true,
+    available: true, image_key: 'tacos.jpg', purchase_price_cents: 600,
+  });
+  assert.equal(product.category, 'restauration');
+  assert.equal(product.category_key, 'restauration');
+  assert.equal(product.photo_url, '/api/images/tacos.jpg');
+  assert.equal('purchase_price_cents' in product, false);
+});
+
+test('réglages commerce : ouvert, préparation bornée, effacement', () => {
+  assert.deepEqual(
+    validateMerchantSettingsUpdate({
+      is_open: false,
+      prep_time_minutes: 25,
+      opening_hours: 'Lun–Dim 11 h à 23 h',
+      description: 'Fast-food halal',
+    }).updates,
+    {
+      is_open: false,
+      prep_time_minutes: 25,
+      opening_hours: 'Lun–Dim 11 h à 23 h',
+      description: 'Fast-food halal',
+    },
+  );
+  assert.deepEqual(
+    validateMerchantSettingsUpdate({ prep_time_minutes: null }).updates,
+    { prep_time_minutes: null },
+  );
+  assert.equal(validateMerchantSettingsUpdate({ is_open: 'oui' }).error, 'is_open_invalid');
+  for (const prep_time_minutes of [4, 181, 12.5, 'abc']) {
+    assert.equal(
+      validateMerchantSettingsUpdate({ prep_time_minutes }).error,
+      'prep_time_invalid',
+      `prep=${prep_time_minutes}`,
+    );
+  }
+  assert.equal(validateMerchantSettingsUpdate({}).error, 'nothing_to_update');
+  // La commission n'est pas un réglage du commerce.
+  assert.equal(
+    validateMerchantSettingsUpdate({ commission_pct: 0 }).error,
+    'nothing_to_update',
+  );
+});
+
+test('vue publique : is_open défaut ouvert, prep_time exposé', () => {
+  const row = {
+    id: 1, name: 'Marché', type: 'marche', description: '',
+    address: '1 rue A', city: 'Laval', phone: '5145550100',
+    halal_verified: false, opening_hours: null,
+    delivery_radius_km: null, latitude: null, longitude: null,
+    created_at: '2026-12-26T00:00:00.000Z',
+  };
+  assert.equal(publicMerchant(row).is_open, true);
+  assert.equal(publicMerchant(row).prep_time_minutes, null);
+  const closed = publicMerchant({ ...row, is_open: false, prep_time_minutes: 30 });
+  assert.equal(closed.is_open, false);
+  assert.equal(closed.prep_time_minutes, 30);
+});
+
+test('commission : 12 % du sous-total articles, arrondi au cent', () => {
+  assert.equal(computeCommissionCents(10000, 12), 1200);
+  assert.equal(computeCommissionCents(999, 12), 120); // 119,88 → 120
+  assert.equal(computeCommissionCents(10000, '12.00'), 1200); // NUMERIC pg
+  assert.equal(computeCommissionCents(10000, 0), 0);
+  assert.equal(computeCommissionCents(0, 12), 0);
+  assert.equal(computeCommissionCents(10000, 'abc'), 0);
+});
+
+test('paiement : défaut cash, debit accepté, autre refusé', () => {
+  assert.deepEqual(validatePaymentMethod({}), { payment_method: 'cash' });
+  assert.deepEqual(validatePaymentMethod({ payment_method: 'debit' }), {
+    payment_method: 'debit',
+  });
+  assert.equal(
+    validatePaymentMethod({ payment_method: 'carte' }).error,
+    'payment_method_invalid',
+  );
+  assert.equal(
+    validatePaymentMethod({ payment_method: 'online' }).error,
+    'payment_method_invalid',
+  );
+});
+
+test('transitions commerce permises', () => {
+  assert.equal(
+    validateMerchantOrderTransition('recue', { status: 'en_preparation' }).ok,
+    true,
+  );
+  assert.equal(
+    validateMerchantOrderTransition('en_preparation', { status: 'prete' }).ok,
+    true,
+  );
+  const refused = validateMerchantOrderTransition('recue', {
+    status: 'annulee',
+    refusal_reason: '  Rupture de stock  ',
+  });
+  assert.equal(refused.ok, true);
+  assert.equal(refused.refusal_reason, 'Rupture de stock');
+  assert.equal(
+    validateMerchantOrderTransition('en_preparation', {
+      status: 'annulee',
+      refusal_reason: 'Four en panne',
+    }).ok,
+    true,
+  );
+});
+
+test('transitions commerce refusées : sauts, fermées, motif requis', () => {
+  // Saut direct recue → prete : il faut accepter d'abord.
+  assert.equal(
+    validateMerchantOrderTransition('recue', { status: 'prete' }).error,
+    'transition_invalid',
+  );
+  for (const current of ['prete', 'en_livraison', 'terminee', 'annulee']) {
+    assert.equal(
+      validateMerchantOrderTransition(current, {
+        status: 'annulee',
+        refusal_reason: 'x',
+      }).error,
+      'transition_invalid',
+      current,
+    );
+  }
+  // Le commerce ne termine ni ne livre lui-même.
+  for (const status of ['terminee', 'en_livraison', 'recue', '']) {
+    assert.equal(
+      validateMerchantOrderTransition('recue', { status }).error,
+      'status_invalid',
+      status,
+    );
+  }
+  assert.equal(
+    validateMerchantOrderTransition('recue', { status: 'annulee' }).error,
+    'refusal_reason_required',
+  );
+  assert.equal(
+    validateMerchantOrderTransition('en_preparation', {
+      status: 'annulee',
+      refusal_reason: '   ',
+    }).error,
+    'refusal_reason_required',
+  );
+});
+
+test('schéma étape 2 : migrations idempotentes présentes', () => {
+  const schema = fs.readFileSync(
+    new URL('../src/schema.sql', import.meta.url),
+    'utf8',
+  );
+  for (const fragment of [
+    'merchants ADD COLUMN IF NOT EXISTS is_open BOOLEAN NOT NULL DEFAULT TRUE',
+    'merchants ADD COLUMN IF NOT EXISTS prep_time_minutes INTEGER',
+    'orders ADD COLUMN IF NOT EXISTS commission_pct NUMERIC(5,2)',
+    'orders ADD COLUMN IF NOT EXISTS commission_cents INTEGER',
+    "orders ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'cash'",
+    'orders ADD COLUMN IF NOT EXISTS refusal_reason TEXT',
+    'orders ADD COLUMN IF NOT EXISTS accepted_at TEXT',
+  ]) {
+    assert.ok(schema.includes(fragment), fragment);
+  }
+});

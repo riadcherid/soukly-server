@@ -7,7 +7,7 @@ import { Router } from 'express';
 import { all, get, run, transaction } from './db.js';
 import { requireAuth } from './auth.js';
 import { requireAdmin } from './admin.js';
-import { quoteFees } from './fees.js';
+import { haversineKm, quoteDistanceFee, quoteFees } from './fees.js';
 import { computeOrderTaxes } from './taxes.js';
 import { sendOrderReceipt } from './email.js';
 import { photoUrl } from './photos.js';
@@ -16,10 +16,69 @@ import {
   notifyNewOrder,
   notifyOrderStatusChange,
 } from './notifications.js';
-import { isMerchantProfileComplete } from './merchants.js';
+import { isMerchantProfileComplete, requireMerchant } from './merchants.js';
 
 const ORDER_STATUSES = ['recue', 'en_preparation', 'prete', 'en_livraison', 'terminee', 'annulee'];
 const ITEM_STATUSES = ['a_collecter', 'collecte', 'manquant'];
+
+// --- Marketplace étape 2 : paiement, commission, transitions ---
+
+// Paiement à la livraison (Riad, 2026-12-24) : comptant ou carte
+// de débit encaissée par le livreur. Défaut cash (comportement
+// historique) ; toute autre valeur est refusée, pas devinée.
+export const PAYMENT_METHODS = ['cash', 'debit'];
+
+export function validatePaymentMethod(body) {
+  const raw = body?.payment_method;
+  if (raw == null || raw === '') return { payment_method: 'cash' };
+  const method = String(raw).trim();
+  if (!PAYMENT_METHODS.includes(method)) {
+    return { error: 'payment_method_invalid' };
+  }
+  return { payment_method: method };
+}
+
+/// Commission Soukly figée sur la commande : pct du commerce au
+/// moment de l'achat, appliqué au sous-total des articles
+/// (itemsTotal, avant frais/taxes/consigne/pourboire), arrondi au
+/// cent. Calculée SERVEUR seulement : un total ou une commission
+/// envoyés par le client sont ignorés.
+export function computeCommissionCents(itemsTotalCents, commissionPct) {
+  const total = Math.max(0, Math.floor(Number(itemsTotalCents) || 0));
+  const pct = Number(commissionPct);
+  if (!Number.isFinite(pct) || pct <= 0) return 0;
+  return Math.round((total * pct) / 100);
+}
+
+// Transitions que le COMMERCE peut faire sur SES commandes :
+// accepter (recue → en_preparation), refuser (recue → annulee,
+// motif requis), prête (en_preparation → prete), annuler en
+// cours de préparation (→ annulee, motif requis). Le reste
+// (en_livraison, terminee) appartient au livreur / à l'admin.
+export const MERCHANT_ORDER_TRANSITIONS = {
+  recue: ['en_preparation', 'annulee'],
+  en_preparation: ['prete', 'annulee'],
+};
+
+/// Validation pure d'une transition commerce. Renvoie { ok: true,
+/// refusal_reason } ou { error } : status_invalid (cible hors du
+/// vocabulaire commerce), transition_invalid (saut non permis
+/// depuis le statut actuel), refusal_reason_required.
+export function validateMerchantOrderTransition(currentStatus, body) {
+  const target = String(body?.status || '').trim();
+  if (!['en_preparation', 'prete', 'annulee'].includes(target)) {
+    return { error: 'status_invalid' };
+  }
+  const allowed = MERCHANT_ORDER_TRANSITIONS[currentStatus] || [];
+  if (!allowed.includes(target)) return { error: 'transition_invalid' };
+  const refusalReason = String(body?.refusal_reason || '').trim();
+  if (target === 'annulee') {
+    if (!refusalReason) return { error: 'refusal_reason_required' };
+    if (refusalReason.length > 500) return { error: 'refusal_reason_too_long' };
+    return { ok: true, status: target, refusal_reason: refusalReason };
+  }
+  return { ok: true, status: target, refusal_reason: null };
+}
 
 const WEIGHT_MIN_G = 1;
 const WEIGHT_MAX_G = 5000; // poids choisi par le client (1 g à 5000 g)
@@ -93,10 +152,30 @@ function publicItem(row) {
 /// l'identifiant de commande, visible par tout le monde. Le prix
 /// d'achat n'apparaît jamais ici : ni sur la commande, ni sur ses
 /// lignes (la marge est calculée côté serveur, dans stats/reports).
-function publicOrder(row, items, { includeHandoverCode = false } = {}) {
+/// Étape 2 : `commission_pct` / `commission_cents` ne sont inclus
+/// que quand `includeCommission` est vrai (client propriétaire,
+/// commerce, admin) — le livreur ne voit pas la commission, comme
+/// il ne voit pas le code de remise.
+function publicOrder(
+  row,
+  items,
+  { includeHandoverCode = false, includeCommission = false } = {},
+) {
   return {
     id: row.id,
     merchant_id: row.merchant_id ?? null,
+    merchant_name: row.merchant_name ?? null,
+    commission_pct: includeCommission
+      ? row.commission_pct == null
+        ? null
+        : Number(row.commission_pct)
+      : undefined,
+    commission_cents: includeCommission ? (row.commission_cents ?? null) : undefined,
+    payment_method: row.payment_method ?? 'cash',
+    refusal_reason: row.refusal_reason ?? null,
+    accepted_at: row.accepted_at ?? null,
+    delivery_distance_km:
+      row.delivery_distance_km == null ? null : Number(row.delivery_distance_km),
     customer_id: row.customer_id,
     customer_name: row.customer_name ?? null,
     customer_email: row.customer_email ?? null,
@@ -133,10 +212,11 @@ export async function loadOrderWithItems(orderId, options = {}) {
   const order = await get(
     `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
             COALESCE(c.email, c.google_email) AS customer_email,
-            cr.username AS courier_name
+            cr.username AS courier_name, m.name AS merchant_name
      FROM orders o
      LEFT JOIN customers c ON c.id = o.customer_id
-     LEFT JOIN couriers cr ON cr.id = o.courier_id WHERE o.id = $1`,
+     LEFT JOIN couriers cr ON cr.id = o.courier_id
+     LEFT JOIN merchants m ON m.id = o.merchant_id WHERE o.id = $1`,
     orderId,
   );
   if (!order) return null;
@@ -236,9 +316,11 @@ async function advanceCollectionStatus(db, orderId, currentStatus) {
   const allFinal = items.every((it) => it.status !== 'a_collecter');
   const next = allFinal ? 'prete' : 'en_preparation';
   if (next === currentStatus) return currentStatus;
+  const now = new Date().toISOString();
   await db.run(
-    'UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3',
-    next, new Date().toISOString(), orderId,
+    `UPDATE orders SET status = $1, updated_at = $2,
+       accepted_at = COALESCE(accepted_at, $2) WHERE id = $3`,
+    next, now, orderId,
   );
   return next;
 }
@@ -246,15 +328,25 @@ async function advanceCollectionStatus(db, orderId, currentStatus) {
 export const ordersRouter = Router();
 
 // POST /api/orders — créer une commande (client connecté).
+// Étape 2 : payment_method cash|debit (défaut cash) ; commande
+// d'un commerce = commerce approuvé, profil complet ET ouvert,
+// commission figée serveur, frais de livraison par distance si
+// latitude/longitude du client fournies et commerce géolocalisé
+// (sinon frais historiques par code postal). Tout total ou
+// commission envoyé par le client est ignoré.
 ordersRouter.post('/orders', requireAuth, async (req, res) => {
   const body = req.body || {};
   const mode = body.mode;
   if (mode !== 'livraison' && mode !== 'cueillette') {
     return res.status(400).json({ ok: false, error: 'mode_invalid' });
   }
+  const payment = validatePaymentMethod(body);
+  if (payment.error) {
+    return res.status(400).json({ ok: false, error: payment.error });
+  }
 
   const postal_code = String(body.postal_code || '').trim();
-  const fees = quoteFees({ postal_code, mode });
+  let fees = quoteFees({ postal_code, mode });
   if (mode === 'livraison' && !fees.postal_valid) {
     return res.status(400).json({ ok: false, error: 'postal_invalid' });
   }
@@ -330,9 +422,12 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
   const merchantId = lines[0]?.merchantId ?? null;
 
   // Un commerce ne reçoit des commandes que s'il est approuvé ET
-  // son profil complet (légal + TPS/TVQ + banque, Riad 2026-12-24).
+  // son profil complet (légal + TPS/TVQ + banque, Riad 2026-12-24)
+  // ET ouvert (étape 2 : is_open, réglé par le commerce lui-même).
+  let merchant = null;
+  let deliveryDistanceKm = null;
   if (merchantId != null) {
-    const merchant = await get('SELECT * FROM merchants WHERE id = $1', merchantId);
+    merchant = await get('SELECT * FROM merchants WHERE id = $1', merchantId);
     if (
       !merchant ||
       merchant.status !== 'approuve' ||
@@ -340,9 +435,62 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     ) {
       return res.status(400).json({ ok: false, error: 'merchant_unavailable' });
     }
+    if (merchant.is_open === false) {
+      return res.status(409).json({ ok: false, error: 'merchant_closed' });
+    }
+    // Frais par distance (paliers fees.js) quand le client envoie
+    // sa position et que le commerce est géolocalisé. Position
+    // partielle ou invalide = refus clair, pas de repli silencieux ;
+    // commerce sans coordonnées = repli honnête sur les frais par
+    // code postal déjà calculés. Cueillette : aucun frais, la
+    // position est ignorée.
+    const hasLat = body.latitude != null && body.latitude !== '';
+    const hasLng = body.longitude != null && body.longitude !== '';
+    if (mode === 'livraison' && (hasLat || hasLng)) {
+      const lat = Number(body.latitude);
+      const lng = Number(body.longitude);
+      if (
+        !hasLat || !hasLng ||
+        !Number.isFinite(lat) || lat < -90 || lat > 90 ||
+        !Number.isFinite(lng) || lng < -180 || lng > 180
+      ) {
+        return res.status(400).json({ ok: false, error: 'position_invalid' });
+      }
+      if (merchant.latitude != null && merchant.longitude != null) {
+        const distanceKm = haversineKm(
+          Number(merchant.latitude), Number(merchant.longitude), lat, lng,
+        );
+        const quote = quoteDistanceFee(
+          distanceKm,
+          merchant.delivery_radius_km == null
+            ? null
+            : Number(merchant.delivery_radius_km),
+        );
+        if (!quote.deliverable) {
+          return res.status(422).json({
+            ok: false,
+            error: 'delivery_unavailable',
+            distance_km: quote.distance_km,
+          });
+        }
+        deliveryDistanceKm = quote.distance_km;
+        fees = {
+          ...fees,
+          delivery_fee_cents: quote.delivery_fee_cents,
+          delivery_zone: 'distance',
+        };
+      }
+    }
   }
 
   const itemsTotal = lines.reduce((sum, l) => sum + l.line_total_cents, 0);
+  // Commission figée (étape 2) : pct actuel du commerce appliqué
+  // au sous-total articles. Commande historique sans commerce :
+  // NULL / NULL, comme avant.
+  const commissionPct = merchant ? Number(merchant.commission_pct) : null;
+  const commissionCents = merchant
+    ? computeCommissionCents(itemsTotal, commissionPct)
+    : null;
   // Taxes TPS/TVQ (source de vérité côté serveur) : par ligne selon
   // rayon / poids / quantité, plus livraison et service. Le total
   // estimé (et final) inclut les taxes. (Les lignes internes sont en
@@ -352,6 +500,7 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
       categoryKey: l.categoryKey,
       soldByWeight: l.soldByWeight,
       prepared: l.prepared,
+      taxExempt: l.taxExempt,
       quantity: l.quantity,
       lineTotalCents: l.line_total_cents,
     })),
@@ -388,10 +537,14 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     const result = await db.run(
       `INSERT INTO orders
          (customer_id, mode, status, address, postal_code, phone, note,
-          delivery_fee_cents, service_fee_cents, tip_cents, tps_cents, tvq_cents, deposit_cents,
-          estimated_total_cents, total_cents, delivery_zone, delivery_code, daily_number, handover_code,
-          merchant_id, created_at, updated_at)
-       VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10, $11, $16, $12, $12, $13, $15, $17, $18, $19, $14, $14)
+          delivery_fee_cents, service_fee_cents, tip_cents, tps_cents,
+          tvq_cents, deposit_cents, estimated_total_cents, total_cents,
+          delivery_zone, delivery_code, daily_number, handover_code,
+          merchant_id, payment_method, commission_pct, commission_cents,
+          delivery_distance_km, created_at, updated_at)
+       VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10, $11,
+               $12, $13, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+               $22, $23, $23)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -399,8 +552,10 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
       String(body.phone || req.customer.phone || '').trim() || null,
       String(body.note || '').trim() || null,
       fees.delivery_fee_cents, fees.service_fee_cents, tip,
-      taxes.tps_cents, taxes.tvq_cents,
-      total, fees.delivery_zone, now, deliveryCode, deposit, dailyNumber, handoverCode, merchantId,
+      taxes.tps_cents, taxes.tvq_cents, deposit,
+      total, fees.delivery_zone, deliveryCode, dailyNumber, handoverCode,
+      merchantId, payment.payment_method, commissionPct, commissionCents,
+      deliveryDistanceKm, now,
     );
     const created = result.rows[0];
     for (const l of lines) {
@@ -416,7 +571,7 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     return created;
   });
 
-  const full = await loadOrderWithItems(order.id, { includeHandoverCode: true });
+  const full = await loadOrderWithItems(order.id, { includeHandoverCode: true, includeCommission: true });
   // Nouvelle commande : l'admin reçoit une notification push
   // « Nouvelle commande » (jamais bloquant).
   notifyNewOrder(full).catch((err) =>
@@ -430,10 +585,11 @@ ordersRouter.get('/orders/mine', requireAuth, async (req, res) => {
   const orders = await all(
     `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
             COALESCE(c.email, c.google_email) AS customer_email,
-            cr.username AS courier_name
+            cr.username AS courier_name, m.name AS merchant_name
      FROM orders o
      LEFT JOIN customers c ON c.id = o.customer_id
      LEFT JOIN couriers cr ON cr.id = o.courier_id
+     LEFT JOIN merchants m ON m.id = o.merchant_id
      WHERE o.customer_id = $1 ORDER BY o.id DESC`,
     req.customer.id,
   );
@@ -443,10 +599,121 @@ ordersRouter.get('/orders/mine', requireAuth, async (req, res) => {
       'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
       order.id,
     );
-    out.push(publicOrder(order, items, { includeHandoverCode: true }));
+    out.push(publicOrder(order, items, { includeHandoverCode: true, includeCommission: true }));
   }
   return res.json({ ok: true, orders: out });
 });
+
+// --- Étape 2 : commandes du commerce connecté ---
+// Bornées à merchant_id = lui : la commande d'un autre commerce
+// (ou historique) répond 404. Le commerce ne reçoit JAMAIS le
+// code de remise à 4 chiffres (client + admin seulement) ; il
+// voit sa commission figée et le mode de paiement.
+
+// GET /api/merchants/me/orders — ses commandes, articles inclus.
+// Filtres : ?status=recue|en_preparation|prete|en_livraison|
+// terminee|annulee, ?limit= (défaut 100, max 200).
+ordersRouter.get('/merchants/me/orders', requireMerchant, async (req, res) => {
+  const status = String(req.query.status || '').trim();
+  if (status && !ORDER_STATUSES.includes(status)) {
+    return res.status(400).json({ ok: false, error: 'status_invalid' });
+  }
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  const orders = status
+    ? await all(
+        `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
+                COALESCE(c.email, c.google_email) AS customer_email,
+                cr.username AS courier_name, m.name AS merchant_name
+         FROM orders o
+         LEFT JOIN customers c ON c.id = o.customer_id
+         LEFT JOIN couriers cr ON cr.id = o.courier_id
+         LEFT JOIN merchants m ON m.id = o.merchant_id
+         WHERE o.merchant_id = $1 AND o.status = $2
+         ORDER BY o.id DESC LIMIT $3`,
+        req.merchant.id, status, limit,
+      )
+    : await all(
+        `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
+                COALESCE(c.email, c.google_email) AS customer_email,
+                cr.username AS courier_name, m.name AS merchant_name
+         FROM orders o
+         LEFT JOIN customers c ON c.id = o.customer_id
+         LEFT JOIN couriers cr ON cr.id = o.courier_id
+         LEFT JOIN merchants m ON m.id = o.merchant_id
+         WHERE o.merchant_id = $1
+         ORDER BY o.id DESC LIMIT $2`,
+        req.merchant.id, limit,
+      );
+  const out = [];
+  for (const order of orders) {
+    const items = await all(
+      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
+      order.id,
+    );
+    out.push(publicOrder(order, items, { includeCommission: true }));
+  }
+  return res.json({ ok: true, orders: out });
+});
+
+// PATCH /api/merchants/me/orders/:id/status — accepter / refuser /
+// prête / annuler SA commande. Corps : { status, refusal_reason? }.
+// Transitions permises : recue → en_preparation (acceptée,
+// accepted_at posé), recue → annulee (refus, motif requis),
+// en_preparation → prete, en_preparation → annulee (motif requis).
+// Cible hors vocabulaire commerce = 400 status_invalid, saut non
+// permis = 409 transition_invalid, motif manquant = 400
+// refusal_reason_required. Le client est notifié (push existant).
+ordersRouter.patch(
+  '/merchants/me/orders/:id/status',
+  requireMerchant,
+  async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(404).json({ ok: false, error: 'order_not_found' });
+    }
+    const order = await get(
+      'SELECT * FROM orders WHERE id = $1 AND merchant_id = $2',
+      id,
+      req.merchant.id,
+    );
+    if (!order) {
+      return res.status(404).json({ ok: false, error: 'order_not_found' });
+    }
+    const check = validateMerchantOrderTransition(order.status, req.body);
+    if (check.error) {
+      const statusCode = check.error === 'transition_invalid' ? 409 : 400;
+      return res.status(statusCode).json({ ok: false, error: check.error });
+    }
+    const now = new Date().toISOString();
+    // Mise à jour conditionnelle au statut lu : si la commande a
+    // bougé entre-temps (admin, livreur, double tap), 409 plutôt
+    // qu'écraser un statut plus avancé.
+    const result = await run(
+      `UPDATE orders
+       SET status = $1, refusal_reason = $2,
+           accepted_at = CASE WHEN $1 = 'en_preparation'
+                              THEN COALESCE(accepted_at, $3)
+                              ELSE accepted_at END,
+           updated_at = $3
+       WHERE id = $4 AND merchant_id = $5 AND status = $6
+       RETURNING *`,
+      check.status,
+      check.refusal_reason,
+      now,
+      id,
+      req.merchant.id,
+      order.status,
+    );
+    if (result.rows.length === 0) {
+      return res.status(409).json({ ok: false, error: 'transition_invalid' });
+    }
+    const full = await loadOrderWithItems(id, { includeCommission: true });
+    notifyOrderStatusChange(full, check.status).catch((err) =>
+      console.error('[fcm] notifyOrderStatusChange :', err.message),
+    );
+    return res.json({ ok: true, order: full });
+  },
+);
 
 // GET /api/orders — toutes les commandes (admin).
 ordersRouter.get('/orders', requireAdmin, async (req, res) => {
@@ -456,20 +723,22 @@ ordersRouter.get('/orders', requireAdmin, async (req, res) => {
     ? await all(
         `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
                 COALESCE(c.email, c.google_email) AS customer_email,
-                cr.username AS courier_name
+                cr.username AS courier_name, m.name AS merchant_name
          FROM orders o
          LEFT JOIN customers c ON c.id = o.customer_id
          LEFT JOIN couriers cr ON cr.id = o.courier_id
+         LEFT JOIN merchants m ON m.id = o.merchant_id
          WHERE o.status = $1 ORDER BY o.id DESC LIMIT $2`,
         status, limit,
       )
     : await all(
         `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
                 COALESCE(c.email, c.google_email) AS customer_email,
-                cr.username AS courier_name
+                cr.username AS courier_name, m.name AS merchant_name
          FROM orders o
          LEFT JOIN customers c ON c.id = o.customer_id
          LEFT JOIN couriers cr ON cr.id = o.courier_id
+         LEFT JOIN merchants m ON m.id = o.merchant_id
          ORDER BY o.id DESC LIMIT $1`,
         limit,
       );
@@ -479,7 +748,7 @@ ordersRouter.get('/orders', requireAdmin, async (req, res) => {
       'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
       order.id,
     );
-    out.push(publicOrder(order, items, { includeHandoverCode: true }));
+    out.push(publicOrder(order, items, { includeHandoverCode: true, includeCommission: true }));
   }
   return res.json({ ok: true, orders: out });
 });
@@ -517,7 +786,7 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
   if (status === 'terminee' && !wasTerminee && !order.receipt_email_sent_at) {
     sendOrderReceipt(id).catch((err) => console.error('[receipt]', err.message));
   }
-  const full = await loadOrderWithItems(id, { includeHandoverCode: true });
+  const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
   // Le client est averti quand sa commande est terminée ou annulée.
   if (status === 'terminee' || status === 'annulee') {
     notifyOrderStatusChange(full, status).catch((err) =>
@@ -551,7 +820,7 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
     'UPDATE orders SET courier_id = $1, updated_at = $2 WHERE id = $3',
     courierId, new Date().toISOString(), id,
   );
-  const full = await loadOrderWithItems(id, { includeHandoverCode: true });
+  const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
   // Commande assignée : le livreur reçoit une notification push.
   if (courierId != null) {
     notifyCourierAssigned(full).catch((err) =>
@@ -618,7 +887,7 @@ ordersRouter.post('/admin/orders/:id/resend-receipt', requireAdmin, async (req, 
     });
   }
   return res.json({
-    ok: true, order: await loadOrderWithItems(id, { includeHandoverCode: true }),
+    ok: true, order: await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true }),
     sent_at: result.sent_at, to: result.to,
   });
 });
@@ -667,7 +936,7 @@ ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req,
     // commande avance tout seul, sans que l'admin le change à la main.
     newStatus = await advanceCollectionStatus(db, orderId, updatedOrder.status);
   });
-  const full = await loadOrderWithItems(orderId, { includeHandoverCode: true });
+  const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
   // Statut avancé tout seul (en préparation / prête) : le client est
   // averti par notification push.
   if (newStatus !== updatedOrder.status) {
@@ -718,7 +987,7 @@ ordersRouter.patch('/orders/:id/items/:itemId/weight', requireAdmin, async (req,
     newStatus = await advanceCollectionStatus(db, orderId, updatedOrder.status);
     return result;
   });
-  const full = await loadOrderWithItems(orderId, { includeHandoverCode: true });
+  const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
   // Statut avancé tout seul (en préparation / prête) : le client est
   // averti par notification push.
   if (newStatus !== updatedOrder.status) {

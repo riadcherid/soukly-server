@@ -7,9 +7,13 @@
 // Étape 1 (fondation) : inscription (statut en_attente), connexion
 // (approuvés seulement), liste publique des approuvés, détail, et
 // gestion admin (approuver / refuser / halal / commission).
-// Le catalogue et les commandes par commerce viendront à l'étape 2
-// (products.merchant_id et orders.merchant_id existent déjà,
-// nullable pour ne rien casser de l'existant).
+//
+// Étape 2 (espace commerce, ce fichier + orders.js) : le commerce
+// gère SES produits (CRUD borné à merchant_id = lui), ses réglages
+// (ouvert/fermé, horaires, temps de préparation), voit SES
+// commandes et les accepte / refuse / marque prêtes. La commande
+// client (orders.js) fige commission et mode de paiement, et
+// refuse un commerce fermé.
 //
 // Mot de passe haché bcrypt comme les clients/livreurs, jeton JWT
 // portant `merchant_id` (un jeton client ou livreur ne passe pas
@@ -31,6 +35,7 @@ import { all, get, run } from './db.js';
 import { requireAdmin } from './admin.js';
 import { isValidEmail, normalizeEmail } from './email.js';
 import { haversineKm, quoteDistanceFee } from './fees.js';
+import { photoUpload, photoUploadError, photoUrl } from './photos.js';
 import {
   isLoginBlocked,
   recordLoginFailure,
@@ -266,6 +271,11 @@ export function publicMerchant(row) {
     city: row.city,
     phone: row.phone,
     halal_verified: row.halal_verified === true,
+    // Étape 2 : ouvert/fermé (défaut ouvert) + temps de
+    // préparation annoncé, visibles par le client avant commande.
+    is_open: row.is_open !== false,
+    prep_time_minutes:
+      row.prep_time_minutes == null ? null : Number(row.prep_time_minutes),
     opening_hours: row.opening_hours || null,
     delivery_radius_km:
       row.delivery_radius_km == null ? null : Number(row.delivery_radius_km),
@@ -390,6 +400,179 @@ export function validateMerchantAdminUpdate(body) {
       return { error: 'commission_invalid' };
     }
     updates.commission_pct = Math.round(pct * 100) / 100;
+  }
+  if (Object.keys(updates).length === 0) return { error: 'nothing_to_update' };
+  return { updates };
+}
+
+// --- Étape 2 : produits et réglages du commerce ---
+
+export const MERCHANT_PRICE_UNITS = ['piece', 'lb', 'kg'];
+const PRODUCT_PRICE_MAX_CENTS = 1000000; // 10 000 $ : borne de sécurité
+const DEFAULT_UNIT_BY_PRICE_UNIT = {
+  piece: 'la pièce',
+  lb: 'la lb',
+  kg: 'le kg',
+};
+
+/// Sérialiseur produit vu par le commerce (même forme que le
+/// catalogue public, + category_key en plus de category). Jamais
+/// de prix d'achat : le commerce fixe son prix de vente, la marge
+/// Soukly passe par la commission, pas par purchase_price_cents.
+export function merchantProduct(row) {
+  const priceUnit = row.price_unit || (row.sold_by_weight ? 'lb' : 'piece');
+  return {
+    id: row.id,
+    merchant_id: row.merchant_id ?? null,
+    name: row.name,
+    description: row.description || '',
+    category: row.category_key,
+    category_key: row.category_key,
+    unit: row.unit,
+    price_cents: row.price_cents,
+    price_unit: priceUnit,
+    sold_by_weight: priceUnit === 'lb' || priceUnit === 'kg',
+    on_special: row.on_special === true,
+    prepared: row.prepared === true,
+    tax_exempt: row.tax_exempt === true,
+    deposit_cents: row.deposit_cents ?? 0,
+    available: row.available === true,
+    image_key: row.image_key ?? null,
+    photo_url: photoUrl(row.image_key),
+  };
+}
+
+/// Validation pure d'un produit commerce (création ou PATCH
+/// partiel). Renvoie { error } ou { fields } (colonnes SQL).
+/// `merchant_id`, `purchase_price_cents`, `tax_exempt`,
+/// `deposit_cents` et `on_special` envoyés par le client sont
+/// IGNORÉS : le propriétaire est forcé côté serveur, le reste
+/// reste du ressort de l'admin. L'existence du rayon
+/// (category_key) est vérifiée en base par la route.
+/// Prix au poids : comme pour l'admin, price_cents est TOUJOURS
+/// le prix au kg stocké (price_unit lb/kg dit seulement comment
+/// l'appli l'affiche / le saisit — conversion $/lb → $/kg côté
+/// appli avant l'envoi, voir POST /api/admin/products).
+export function validateMerchantProductInput(body, { partial = false } = {}) {
+  const fields = {};
+  const present = (key) => body?.[key] !== undefined;
+
+  if (!partial || present('name')) {
+    const name = String(body?.name || '').trim();
+    if (!name) return { error: 'name_required' };
+    if (name.length > 200) return { error: 'name_too_long' };
+    fields.name = name;
+  }
+  if (present('description')) {
+    const description = String(body.description || '').trim();
+    if (description.length > 1000) return { error: 'description_too_long' };
+    fields.description = description;
+  } else if (!partial) {
+    fields.description = '';
+  }
+  // category_key, alias category accepté (forme du catalogue).
+  const categoryRaw = present('category_key') ? body.category_key : body?.category;
+  if (!partial || categoryRaw !== undefined) {
+    const categoryKey = String(categoryRaw || '').trim();
+    if (!categoryKey) return { error: 'category_required' };
+    if (categoryKey.length > 100) return { error: 'category_invalid' };
+    fields.category_key = categoryKey;
+  }
+  if (!partial || present('price_cents')) {
+    const price = body?.price_cents;
+    if (
+      typeof price === 'boolean' ||
+      price == null ||
+      price === '' ||
+      !Number.isInteger(Number(price)) ||
+      Number(price) <= 0 ||
+      Number(price) > PRODUCT_PRICE_MAX_CENTS
+    ) {
+      return { error: 'price_invalid' };
+    }
+    fields.price_cents = Number(price);
+  }
+  if (!partial || present('price_unit') || present('sold_by_weight')) {
+    let priceUnit = String(body?.price_unit || '').trim();
+    if (!priceUnit) {
+      // Ancien client : déduit de sold_by_weight, défaut pièce.
+      priceUnit = body?.sold_by_weight === true ? 'lb' : 'piece';
+    }
+    if (!MERCHANT_PRICE_UNITS.includes(priceUnit)) {
+      return { error: 'price_unit_invalid' };
+    }
+    fields.price_unit = priceUnit;
+    fields.sold_by_weight = priceUnit === 'lb' || priceUnit === 'kg';
+  }
+  if (present('unit')) {
+    const unit = String(body.unit || '').trim();
+    if (!unit || unit.length > 60) return { error: 'unit_invalid' };
+    fields.unit = unit;
+  } else if (!partial) {
+    fields.unit = DEFAULT_UNIT_BY_PRICE_UNIT[fields.price_unit];
+  }
+  for (const flag of ['available', 'prepared']) {
+    if (present(flag)) {
+      if (typeof body[flag] !== 'boolean') return { error: `${flag}_invalid` };
+      fields[flag] = body[flag];
+    } else if (!partial) {
+      // Un produit créé par le commerce est vendable tout de suite
+      // (available=true) sauf s'il dit le contraire.
+      fields[flag] = flag === 'available';
+    }
+  }
+  if (present('image_key')) {
+    const imageKey =
+      body.image_key == null ? null : String(body.image_key).trim() || null;
+    if (
+      imageKey != null &&
+      (imageKey.length > 200 ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(imageKey) ||
+        imageKey.includes('..'))
+    ) {
+      return { error: 'image_key_invalid' };
+    }
+    fields.image_key = imageKey;
+  } else if (!partial) {
+    fields.image_key = null;
+  }
+  if (partial && Object.keys(fields).length === 0) {
+    return { error: 'nothing_to_update' };
+  }
+  return { fields };
+}
+
+/// Validation pure des réglages commerce (PUT
+/// /merchants/me/settings, partiel). Renvoie { error } ou
+/// { updates } (colonnes SQL). prep_time_minutes : 5 à 180, ou
+/// null pour effacer ; opening_hours / description : texte libre
+/// borné, chaîne vide = effacer (description retombe à '').
+export function validateMerchantSettingsUpdate(body) {
+  const updates = {};
+  if (body?.is_open !== undefined) {
+    if (typeof body.is_open !== 'boolean') return { error: 'is_open_invalid' };
+    updates.is_open = body.is_open;
+  }
+  if (body?.prep_time_minutes !== undefined) {
+    if (body.prep_time_minutes == null || body.prep_time_minutes === '') {
+      updates.prep_time_minutes = null;
+    } else {
+      const minutes = Number(body.prep_time_minutes);
+      if (!Number.isInteger(minutes) || minutes < 5 || minutes > 180) {
+        return { error: 'prep_time_invalid' };
+      }
+      updates.prep_time_minutes = minutes;
+    }
+  }
+  if (body?.opening_hours !== undefined) {
+    const hours = String(body.opening_hours || '').trim();
+    if (hours.length > 200) return { error: 'opening_hours_too_long' };
+    updates.opening_hours = hours || null;
+  }
+  if (body?.description !== undefined) {
+    const description = String(body.description || '').trim();
+    if (description.length > 500) return { error: 'description_too_long' };
+    updates.description = description;
   }
   if (Object.keys(updates).length === 0) return { error: 'nothing_to_update' };
   return { updates };
@@ -552,6 +735,200 @@ merchantsRouter.put('/merchants/me/profile', requireMerchant, async (req, res) =
     profile_complete: merchant.profile_complete,
     missing_fields: merchant.missing_fields,
   });
+});
+
+// --- Étape 2 : espace commerce (ses produits, ses réglages) ---
+// Toutes ces routes exigent requireMerchant et ne touchent QUE
+// les données du commerce connecté : un produit d'un autre
+// commerce (ou historique, merchant_id NULL) répond 404, comme
+// s'il n'existait pas.
+
+// PUT /api/merchants/me/settings — ouvrir/fermer, horaires,
+// temps de préparation, description. Partiel : seuls les champs
+// envoyés sont touchés. is_open=false bloque les nouvelles
+// commandes (merchant_closed, voir orders.js) sans cacher le
+// commerce de la liste publique.
+merchantsRouter.put('/merchants/me/settings', requireMerchant, async (req, res) => {
+  const { error, updates } = validateMerchantSettingsUpdate(req.body);
+  if (error) return res.status(400).json({ ok: false, error });
+  const setClauses = [];
+  const params = [];
+  for (const [column, value] of Object.entries(updates)) {
+    params.push(value);
+    setClauses.push(`${column} = $${params.length}`);
+  }
+  params.push(new Date().toISOString());
+  setClauses.push(`updated_at = $${params.length}`);
+  params.push(req.merchant.id);
+  const result = await run(
+    `UPDATE merchants SET ${setClauses.join(', ')}
+     WHERE id = $${params.length} RETURNING *`,
+    ...params,
+  );
+  return res.json({ ok: true, merchant: adminMerchant(result.rows[0]) });
+});
+
+// GET /api/merchants/me/categories — rayons existants entre
+// lesquels le commerce choisit pour ses produits (même liste que
+// GET /api/catalog, sans le reste du catalogue).
+merchantsRouter.get('/merchants/me/categories', requireMerchant, async (req, res) => {
+  const categories = await all(
+    'SELECT key, label, sort FROM categories ORDER BY sort',
+  );
+  return res.json({ ok: true, categories });
+});
+
+// POST /api/merchants/me/upload-photo — photo produit (multipart,
+// champ `photo`, JPEG/PNG/WebP, 5 Mo max, même infra que l'admin).
+// Réponse : { ok, image_key, mime_type, size } ; passer ensuite
+// image_key à la création / modification du produit.
+merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, (req, res) => {
+  photoUpload.single('photo')(req, res, (err) => {
+    if (err) {
+      const { status, body } = photoUploadError(err);
+      return res.status(status).json(body);
+    }
+    if (!req.file) {
+      return res.status(400).json({ ok: false, error: 'photo_required' });
+    }
+    return res.status(201).json({
+      ok: true,
+      image_key: req.file.filename,
+      mime_type: req.file.mimetype,
+      size: req.file.size,
+    });
+  });
+});
+
+// GET /api/merchants/me/products — ses produits seulement.
+// Filtre facultatif : ?available=true|false.
+merchantsRouter.get('/merchants/me/products', requireMerchant, async (req, res) => {
+  const availableRaw = String(req.query.available || '').trim();
+  if (availableRaw && availableRaw !== 'true' && availableRaw !== 'false') {
+    return res.status(400).json({ ok: false, error: 'available_invalid' });
+  }
+  const rows = availableRaw
+    ? await all(
+        `SELECT * FROM products WHERE merchant_id = $1 AND available = $2
+         ORDER BY id`,
+        req.merchant.id,
+        availableRaw === 'true',
+      )
+    : await all(
+        'SELECT * FROM products WHERE merchant_id = $1 ORDER BY id',
+        req.merchant.id,
+      );
+  return res.json({ ok: true, products: rows.map(merchantProduct) });
+});
+
+// POST /api/merchants/me/products — créer un produit. Le rayon
+// doit exister (GET /merchants/me/categories) ; merchant_id est
+// forcé au commerce connecté, quoi que le corps contienne.
+merchantsRouter.post('/merchants/me/products', requireMerchant, async (req, res) => {
+  const { error, fields } = validateMerchantProductInput(req.body);
+  if (error) return res.status(400).json({ ok: false, error });
+  const category = await get(
+    'SELECT key FROM categories WHERE key = $1',
+    fields.category_key,
+  );
+  if (!category) {
+    return res.status(400).json({ ok: false, error: 'category_not_found' });
+  }
+  // products.id n'est pas SERIAL (catalogue historique) : nouvel id
+  // calculé dans la même requête que l'insertion.
+  const result = await run(
+    `INSERT INTO products
+       (id, merchant_id, name, description, category_key, unit,
+        price_cents, price_unit, sold_by_weight, available, prepared,
+        image_key)
+     SELECT COALESCE(MAX(id), 0) + 1, $1, $2, $3, $4, $5, $6, $7, $8,
+            $9, $10, $11
+     FROM products
+     RETURNING *`,
+    req.merchant.id,
+    fields.name,
+    fields.description,
+    fields.category_key,
+    fields.unit,
+    fields.price_cents,
+    fields.price_unit,
+    fields.sold_by_weight,
+    fields.available,
+    fields.prepared,
+    fields.image_key,
+  );
+  return res.status(201).json({ ok: true, product: merchantProduct(result.rows[0]) });
+});
+
+// PATCH /api/merchants/me/products/:id — modifier SON produit
+// (partiel ; available=false pour le retirer de la vente sans le
+// supprimer). Produit d'un autre commerce ou historique = 404.
+merchantsRouter.patch('/merchants/me/products/:id', requireMerchant, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(404).json({ ok: false, error: 'product_not_found' });
+  }
+  const { error, fields } = validateMerchantProductInput(req.body, {
+    partial: true,
+  });
+  if (error) return res.status(400).json({ ok: false, error });
+  if (fields.category_key !== undefined) {
+    const category = await get(
+      'SELECT key FROM categories WHERE key = $1',
+      fields.category_key,
+    );
+    if (!category) {
+      return res.status(400).json({ ok: false, error: 'category_not_found' });
+    }
+  }
+  const setClauses = [];
+  const params = [];
+  for (const [column, value] of Object.entries(fields)) {
+    params.push(value);
+    setClauses.push(`${column} = $${params.length}`);
+  }
+  params.push(id, req.merchant.id);
+  const result = await run(
+    `UPDATE products SET ${setClauses.join(', ')}
+     WHERE id = $${params.length - 1} AND merchant_id = $${params.length}
+     RETURNING *`,
+    ...params,
+  );
+  if (result.rows.length === 0) {
+    return res.status(404).json({ ok: false, error: 'product_not_found' });
+  }
+  return res.json({ ok: true, product: merchantProduct(result.rows[0]) });
+});
+
+// DELETE /api/merchants/me/products/:id — supprimer SON produit.
+// Référencé par une commande = 409 product_in_use (désactiver
+// avec PATCH available=false dans ce cas).
+merchantsRouter.delete('/merchants/me/products/:id', requireMerchant, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(404).json({ ok: false, error: 'product_not_found' });
+  }
+  const product = await get(
+    'SELECT id FROM products WHERE id = $1 AND merchant_id = $2',
+    id,
+    req.merchant.id,
+  );
+  if (!product) {
+    return res.status(404).json({ ok: false, error: 'product_not_found' });
+  }
+  try {
+    await run(
+      'DELETE FROM products WHERE id = $1 AND merchant_id = $2',
+      id,
+      req.merchant.id,
+    );
+  } catch (err) {
+    if (err.code === '23503') {
+      return res.status(409).json({ ok: false, error: 'product_in_use' });
+    }
+    throw err;
+  }
+  return res.json({ ok: true, deleted_id: id });
 });
 
 // GET /api/merchants — liste publique des commerces APPROUVÉS
