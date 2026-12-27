@@ -13,7 +13,12 @@ import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
 import { fetchJson } from './http.js';
 import { photoUrl } from './photos.js';
-import { emailSettingsFromStore, sendTestEmail } from './email.js';
+import {
+  emailSettingsFromStore,
+  isValidEmail,
+  normalizeEmail,
+  sendTestEmail,
+} from './email.js';
 
 export const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 if (!ADMIN_TOKEN && !process.env.ADMIN_EMAIL) {
@@ -432,30 +437,118 @@ async function courierActiveOrderId(courierId) {
   return row?.id ?? null;
 }
 
+/// Courriel optionnel d'un livreur créé/géré par l'admin :
+/// normalisé, ou null si absent/vide. Sans courriel attaché, le
+/// « mot de passe oublié » par courriel ne peut rien envoyer
+/// (anciens comptes au nom d'utilisateur seulement).
+export function normalizeAdminCourierEmail(value) {
+  if (value == null || String(value).trim() === '') return null;
+  const email = normalizeEmail(value);
+  return isValidEmail(email) ? email : undefined;
+}
+
 // POST /api/admin/couriers — créer un compte livreur.
-// Corps : { username, password, name? }. Mot de passe 12 car. min (auth v22).
+// Corps : { username, password, name?, email? }.
+// Mot de passe 12 car. min (auth v22). Le courriel est optionnel
+// pour compatibilité avec l'écran admin actuel, mais fortement
+// recommandé : c'est lui qui reçoit le code « mot de passe oublié ».
 adminRouter.post('/couriers', async (req, res) => {
   const username = String(req.body?.username || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const name = String(req.body?.name || '').trim() || null;
+  const email = normalizeAdminCourierEmail(req.body?.email);
   if (!COURIER_USERNAME_REGEX.test(username)) {
     return res.status(400).json({ ok: false, error: 'username_invalid' });
   }
   if (password.length < COURIER_PASSWORD_MIN_LENGTH) {
     return res.status(400).json({ ok: false, error: 'password_too_short' });
   }
+  if (email === undefined) {
+    return res.status(400).json({ ok: false, error: 'email_invalid' });
+  }
   const taken = await get('SELECT id FROM couriers WHERE username = $1', username);
   if (taken) return res.status(409).json({ ok: false, error: 'username_taken' });
+  if (email) {
+    const emailTaken = await get(
+      'SELECT id FROM couriers WHERE email = $1',
+      email,
+    );
+    if (emailTaken) {
+      return res.status(409).json({ ok: false, error: 'email_already_registered' });
+    }
+  }
   // Créé par l'admin = approuvé et vérifié d'office (auth v22 ;
   // l'inscription libre passe par /api/auth/v2/register, en
   // attente d'approbation + double vérification).
   const now = new Date().toISOString();
   const result = await run(
-    `INSERT INTO couriers (username, name, password_hash, created_at, status, email_verified_at, phone_verified_at)
-     VALUES ($1, $2, $3, $4, 'approuve', $4, $4) RETURNING *`,
-    username, name, bcrypt.hashSync(password, 10), now,
+    `INSERT INTO couriers (username, name, email, password_hash, created_at, status, email_verified_at, phone_verified_at)
+     VALUES ($1, $2, $3, $4, $5, 'approuve', $5, $5) RETURNING *`,
+    username, name, email, bcrypt.hashSync(password, 10), now,
   );
   return res.status(201).json({ ok: true, courier: publicCourierRow(result.rows[0]) });
+});
+
+// PATCH /api/admin/couriers/{id} — attacher/corriger le courriel
+// d'un livreur (anciens comptes sans courriel) et/ou réinitialiser
+// son mot de passe par l'admin. Corps : { email?, password? }.
+// Un nouveau mot de passe invalide les sessions du livreur.
+adminRouter.patch('/couriers/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  const courier = await get('SELECT * FROM couriers WHERE id = $1', id);
+  if (!courier) return res.status(404).json({ ok: false, error: 'courier_not_found' });
+
+  const hasEmail = Object.hasOwn(req.body || {}, 'email');
+  const hasPassword = Object.hasOwn(req.body || {}, 'password');
+  if (!hasEmail && !hasPassword) {
+    return res.status(400).json({ ok: false, error: 'nothing_to_update' });
+  }
+  const email = hasEmail
+    ? normalizeAdminCourierEmail(req.body.email)
+    : courier.email;
+  if (email === undefined) {
+    return res.status(400).json({ ok: false, error: 'email_invalid' });
+  }
+  const password = hasPassword ? String(req.body.password || '') : null;
+  if (hasPassword && password.length < COURIER_PASSWORD_MIN_LENGTH) {
+    return res.status(400).json({ ok: false, error: 'password_too_short' });
+  }
+  if (email && email !== courier.email) {
+    const emailTaken = await get(
+      'SELECT id FROM couriers WHERE email = $1 AND id <> $2',
+      email,
+      id,
+    );
+    if (emailTaken) {
+      return res.status(409).json({ ok: false, error: 'email_already_registered' });
+    }
+  }
+
+  const now = new Date().toISOString();
+  const result = await run(
+    `UPDATE couriers
+     SET email = $1,
+         email_verified_at = CASE
+           WHEN $1::text IS NULL THEN NULL
+           WHEN $2::boolean THEN $3
+           ELSE email_verified_at
+         END,
+         password_hash = CASE
+           WHEN $4::boolean THEN $5
+           ELSE password_hash
+         END,
+         session_version = session_version +
+           CASE WHEN $4::boolean THEN 1 ELSE 0 END
+     WHERE id = $6
+     RETURNING *`,
+    email,
+    hasEmail && Boolean(email),
+    now,
+    hasPassword,
+    hasPassword ? bcrypt.hashSync(password, 10) : null,
+    id,
+  );
+  return res.json({ ok: true, courier: publicCourierRow(result.rows[0]) });
 });
 
 // GET /api/admin/couriers — liste des livreurs, avec leur

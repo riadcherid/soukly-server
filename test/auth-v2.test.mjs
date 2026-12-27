@@ -13,6 +13,7 @@ import {
   isDoubleVerified,
   isValidPhone,
   maskPhone,
+  passwordResetOutcomeMetadata,
   validateV2Registration,
 } from '../src/auth-v2.js';
 import {
@@ -26,7 +27,10 @@ import {
   buildSecurityNotificationEmail,
   buildVerificationCodeEmail,
 } from '../src/email.js';
-import { adminEnvConfigured } from '../src/admin.js';
+import {
+  adminEnvConfigured,
+  normalizeAdminCourierEmail,
+} from '../src/admin.js';
 import { validateMerchantRegistration } from '../src/merchants.js';
 
 const clientBody = {
@@ -420,4 +424,28 @@ test('config admin env : courriel + hash requis', () => {
     }),
     true,
   );
+});
+
+test('mot de passe oublié : résultat journalisable sans code ni adresse', () => {
+  assert.deepEqual(passwordResetOutcomeMetadata({ ok: true }), {
+    outcome: 'sent',
+  });
+  assert.deepEqual(
+    passwordResetOutcomeMetadata({ ok: false, error: 'email_not_configured' }),
+    { outcome: 'failed', error: 'email_not_configured' },
+  );
+  assert.deepEqual(passwordResetOutcomeMetadata(null), {
+    outcome: 'failed',
+    error: 'internal_error',
+  });
+});
+
+test('livreur créé par admin : courriel optionnel normalisé', () => {
+  assert.equal(normalizeAdminCourierEmail(undefined), null);
+  assert.equal(normalizeAdminCourierEmail('  '), null);
+  assert.equal(
+    normalizeAdminCourierEmail(' Livreur@Exemple.ca '),
+    'livreur@exemple.ca',
+  );
+  assert.equal(normalizeAdminCourierEmail('pas-un-courriel'), undefined);
 });

@@ -1171,9 +1171,26 @@ authV2Router.post('/auth/v2/admin/verify', async (req, res) => {
 
 // --- Mot de passe oublié ---
 
+/// Résultat journalisable d'une demande de réinitialisation :
+/// catégorie seulement, jamais le code ni l'adresse de destination.
+/// La réponse HTTP reste générique (anti-énumération), mais un
+/// échec Brevo/configuration/limite ne doit plus être silencieux
+/// côté serveur — sinon l'utilisateur attend un code qui n'est
+/// jamais parti et personne ne peut diagnostiquer.
+export function passwordResetOutcomeMetadata(result) {
+  if (result?.ok) return { outcome: 'sent' };
+  return {
+    outcome: 'failed',
+    error: String(result?.error || 'internal_error'),
+  };
+}
+
 // POST /api/auth/v2/forgot-password { role, email } — réponse
 // générique toujours (on ne révèle jamais si le compte existe) ;
-// code courriel `reset` seulement si le compte existe.
+// code courriel `reset` seulement si le compte existe. Les anciens
+// comptes livreurs créés par l'admin avec un nom d'utilisateur
+// seulement ont `email = NULL` : aucun code ne peut partir tant
+// qu'un courriel n'est pas attaché au compte (PATCH admin).
 authV2Router.post('/auth/v2/forgot-password', async (req, res) => {
   const role = String(req.body?.role || '').trim();
   if (!AUTH_ROLES.includes(role)) return fail(res, 400, 'role_invalid');
@@ -1185,13 +1202,30 @@ authV2Router.post('/auth/v2/forgot-password', async (req, res) => {
     // Destination = courriel du compte (pas celui saisi, au cas où
     // l'identifiant Google diffère).
     const destination = account.email || account.google_email || email;
-    await sendEmailCode({
-      purpose: 'reset',
+    let result;
+    try {
+      result = await sendEmailCode({
+        purpose: 'reset',
+        role,
+        accountId: account.id,
+        email: destination,
+      });
+    } catch {
+      result = { ok: false, error: 'internal_error' };
+    }
+    const metadata = passwordResetOutcomeMetadata(result);
+    if (metadata.outcome === 'failed') {
+      console.error(
+        '[auth-v2] code de réinitialisation non envoyé :',
+        metadata.error,
+      );
+    }
+    await logSecurityEvent(
       role,
-      accountId: account.id,
-      email: destination,
-    }).catch(() => null);
-    await logSecurityEvent(role, account.id, 'password_reset_requested');
+      account.id,
+      'password_reset_requested',
+      metadata,
+    );
   }
   return res.json({
     ok: true,
