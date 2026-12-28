@@ -38,7 +38,12 @@ import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import { handleDescribePhoto, requireAdmin } from './admin.js';
 import { notifyAccountDecision } from './notifications.js';
 import { isValidEmail, normalizeEmail } from './email.js';
-import { haversineKm, quoteDistanceFee } from './fees.js';
+import { haversineKm } from './fees.js';
+import {
+  deliveryFeeCents,
+  estimateDistanceMeters,
+  getActivePricing,
+} from './finance-core.js';
 import {
   normalizeCanadianPostalCode,
   normalizeCoordinates,
@@ -437,6 +442,7 @@ export function adminMerchant(row) {
     email: row.email,
     status: row.status,
     commission_pct: Number(row.commission_pct),
+    commission_bps_override: row.commission_bps_override ?? null,
     profile_complete,
     missing_fields,
     legal_name: row.legal_name || null,
@@ -543,6 +549,18 @@ export function validateMerchantAdminUpdate(body) {
       return { error: 'commission_invalid' };
     }
     updates.commission_pct = Math.round(pct * 100) / 100;
+    // Finance v1.0 : un taux posé par l'admin est une exception
+    // commerce qui prime sur le tarif global.
+    updates.commission_bps_override = Math.round(pct * 100);
+  }
+  if (body?.commission_bps_override !== undefined) {
+    const bps = body.commission_bps_override;
+    if (bps !== null &&
+        (!Number.isInteger(bps) || bps < 0 || bps > 10000)) {
+      return { error: 'commission_invalid' };
+    }
+    updates.commission_bps_override = bps;
+    if (bps != null) updates.commission_pct = bps / 100;
   }
   if (body?.types !== undefined || body?.type !== undefined) {
     const { types, error } = normalizeMerchantTypes(body);
@@ -1278,16 +1296,26 @@ merchantsRouter.post('/merchants/:id/delivery-quote', rateLimit({ max: 120 }), a
   if (merchant.latitude == null || merchant.longitude == null) {
     return res.status(422).json({ ok: false, error: 'merchant_position_missing' });
   }
-  const distanceKm = haversineKm(
-    Number(merchant.latitude), Number(merchant.longitude), lat, lng,
+  const pricing = await getActivePricing();
+  const distanceMeters = estimateDistanceMeters(
+    { lat: Number(merchant.latitude), lng: Number(merchant.longitude) },
+    { lat, lng },
+    pricing.params,
   );
-  const quote = quoteDistanceFee(
-    distanceKm,
-    merchant.delivery_radius_km == null
-      ? null
-      : Number(merchant.delivery_radius_km),
-  );
-  return res.json({ ok: true, merchant_id: merchant.id, ...quote });
+  const radiusKm = merchant.delivery_radius_km == null
+    ? null : Number(merchant.delivery_radius_km);
+  const deliverable = radiusKm == null || distanceMeters / 1000 <= radiusKm;
+  return res.json({
+    ok: true,
+    merchant_id: merchant.id,
+    deliverable,
+    distance_km: Math.round(distanceMeters / 10) / 100,
+    distance_meters: distanceMeters,
+    distance_is_estimate: true,
+    delivery_fee_cents: deliverable
+      ? deliveryFeeCents(distanceMeters, pricing.params) : null,
+    pricing_version: pricing.version,
+  });
 });
 
 // --- Admin (jeton ADMIN_TOKEN, monté sous /api/admin) ---

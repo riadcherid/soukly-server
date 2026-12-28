@@ -139,12 +139,13 @@ test('S04 suivi : expiration et payload minimal', () => {
 });
 
 test('B01 zone pilote : hors Grand Montréal refusé', () => {
-  assert.equal(quoteFees({ postal_code: 'H4L 1A1', mode: 'livraison' })
-    .delivery_fee_cents, 299);
-  assert.equal(quoteFees({ postal_code: 'H2X 1Y6', mode: 'livraison' })
-    .delivery_fee_cents, 499);
-  assert.equal(quoteFees({ postal_code: 'H7N 1A1', mode: 'livraison' })
-    .delivery_fee_cents, 799);
+  // Finance v1.0 : quoteFees = éligibilité seulement, prix par
+  // distance dans le moteur financier (plus de grille par zone).
+  for (const postal of ['H4L 1A1', 'H2X 1Y6', 'H7N 1A1']) {
+    const q = quoteFees({ postal_code: postal, mode: 'livraison' });
+    assert.equal(q.deliverable, true, postal);
+    assert.equal(q.delivery_fee_cents, null, postal);
+  }
   // Longueuil (J4) retiré de la zone par Riad le 2026-12-28.
   const longueuil = quoteFees({ postal_code: 'J4K 1A1', mode: 'livraison' });
   assert.equal(longueuil.deliverable, false);
@@ -312,6 +313,9 @@ test('intégration S05/S04/B03 HTTP + base jetable',
         delivery_postal_code: 'H2X 1Y6', client_name: 'Cliente',
         client_phone: clientPhone, package_details: 'Sac',
         amount_cents: 3000, payment_method: 'cash',
+        // Finance v1.0 : prix par distance estimée, coordonnées exigées.
+        pickup_latitude: 45.505, pickup_longitude: -73.565,
+        delivery_latitude: 45.510, delivery_longitude: -73.560,
       };
       const key = `manual-${suffix}`;
       const created = await call(

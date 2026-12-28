@@ -59,12 +59,12 @@ test('mise à jour admin : statut, halal, commission bornée', () => {
   const ok = validateMerchantAdminUpdate({
     status: 'approuve',
     halal_verified: true,
-    commission_pct: 12.5,
+    commission_pct: 12.5, commission_bps_override: 1250,
   });
   assert.deepEqual(ok.updates, {
     status: 'approuve',
     halal_verified: true,
-    commission_pct: 12.5,
+    commission_pct: 12.5, commission_bps_override: 1250,
   });
   assert.equal(validateMerchantAdminUpdate({ status: 'x' }).error, 'status_invalid');
   assert.equal(
@@ -108,15 +108,15 @@ test('vue publique : ni courriel, ni commission, ni hash', () => {
 
 import { haversineKm, quoteDistanceFee } from '../src/fees.js';
 
-test('frais de livraison par distance : paliers et rayon', () => {
-  assert.equal(quoteDistanceFee(2).delivery_fee_cents, 299);
-  assert.equal(quoteDistanceFee(5).delivery_fee_cents, 499);
-  assert.equal(quoteDistanceFee(9).delivery_fee_cents, 699);
-  assert.equal(quoteDistanceFee(14).delivery_fee_cents, 899);
-  assert.equal(quoteDistanceFee(20).deliverable, false);
-  // Rayon du commerce plus petit que la distance : refusé.
+test('frais de livraison par distance : finance v1.0 et rayon', () => {
+  // Distance à vol d'oiseau × facteur routier 1,3, puis
+  // 2,99 $ / 2 km + 1,00 $/km au prorata.
+  assert.equal(quoteDistanceFee(1).delivery_fee_cents, 299); // 1,3 km est.
+  assert.equal(quoteDistanceFee(2).delivery_fee_cents, 359); // 2,6 km est.
+  assert.equal(quoteDistanceFee(5).delivery_fee_cents, 749); // 6,5 km est.
+  assert.equal(quoteDistanceFee(20).deliverable, true); // plus de palier max
   assert.equal(quoteDistanceFee(5, 4).deliverable, false);
-  assert.equal(quoteDistanceFee(5, 8).delivery_fee_cents, 499);
+  assert.equal(quoteDistanceFee(5, 8).delivery_fee_cents, 749);
   assert.equal(quoteDistanceFee('x').deliverable, false);
 });
 

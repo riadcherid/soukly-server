@@ -1050,3 +1050,143 @@ CREATE TABLE IF NOT EXISTS batching_assignments (
 );
 CREATE INDEX IF NOT EXISTS idx_batching_assignments_courier
   ON batching_assignments (courier_id, created_at);
+
+-- Moteur financier v1.0 (tarifs confirmés par Riad le
+-- 2026-12-28, cahier financier ChatGPT) : commission 15 %,
+-- service client 5 % (0,99 $–4,99 $), livraison 2,99 $ jusqu'à
+-- 2 km + 1,00 $/km au prorata, livreur 100 % livraison +
+-- 100 % pourboire + complément Soukly max(0, 2 $ − pourboire),
+-- max 4 commandes simultanées. Additif et idempotent : les
+-- anciennes commandes gardent leurs montants figés, aucun
+-- recalcul rétroactif.
+-- Exception commission par commerce : NULL = tarif global de la
+-- version de tarification active ; non NULL = exception admin.
+-- Les commerces existants à un taux différent de l'ancien
+-- défaut 12 % sont migrés en exception une seule fois ; ceux à
+-- 12 % (ancien défaut, pas une exception négociée) passent au
+-- nouveau tarif global.
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS commission_bps_override INTEGER;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM schema_migrations WHERE key = 'finance_v1_commission'
+  ) THEN
+    UPDATE merchants
+       SET commission_bps_override = ROUND(commission_pct * 100)::int
+     WHERE commission_pct IS NOT NULL AND commission_pct <> 12.00;
+    INSERT INTO schema_migrations (key, applied_at)
+    VALUES ('finance_v1_commission',
+            to_char(now() AT TIME ZONE 'UTC',
+                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
+  END IF;
+END $$;
+ALTER TABLE merchants ALTER COLUMN commission_pct SET DEFAULT 15.00;
+
+-- Versions de tarification : historique non destructif, une
+-- version active = la plus récente dont effective_at est passé
+-- et pricing_enabled vrai. Aucune ligne n'est modifiée après
+-- création (journal immuable auteur/raison/date d'effet).
+CREATE TABLE IF NOT EXISTS pricing_versions (
+  id SERIAL PRIMARY KEY,
+  version INTEGER NOT NULL UNIQUE,
+  params JSONB NOT NULL,
+  effective_at TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- Devis serveur à durée limitée, lié au client et à l'empreinte
+-- du panier/adresse ; consommé une seule fois par le checkout.
+CREATE TABLE IF NOT EXISTS pricing_quotes (
+  id TEXT PRIMARY KEY,
+  customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  merchant_id INTEGER REFERENCES merchants(id) ON DELETE SET NULL,
+  payload_hash TEXT NOT NULL,
+  pricing_version_id INTEGER REFERENCES pricing_versions(id),
+  snapshot JSONB NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pricing_quotes_customer
+  ON pricing_quotes (customer_id, created_at DESC);
+
+-- Snapshot financier figé sur la commande (colonnes requêtables
+-- + JSON complet). NULL sur les anciennes commandes.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pricing_version_id INTEGER
+  REFERENCES pricing_versions(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS quote_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS subtotal_products_cents INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS complement_cents INTEGER
+  NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_guaranteed_cents INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_net_cents INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_gross_cents INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS distance_meters INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS distance_source TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS distance_is_estimate BOOLEAN
+  NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS finance_snapshot JSONB;
+
+-- Journal financier append-only : écritures équilibrées par
+-- groupe d'événement (somme signée = 0), idempotence par
+-- event_key unique. Jamais de mise à jour ni de suppression.
+CREATE TABLE IF NOT EXISTS finance_ledger (
+  id SERIAL PRIMARY KEY,
+  event_key TEXT NOT NULL UNIQUE,
+  event_group TEXT NOT NULL,
+  order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+  entry_type TEXT NOT NULL,
+  beneficiary_type TEXT NOT NULL
+    CHECK (beneficiary_type IN
+      ('customer', 'merchant', 'courier', 'platform', 'taxes', 'deposit')),
+  beneficiary_id INTEGER,
+  amount_cents INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'CAD',
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_finance_ledger_order
+  ON finance_ledger (order_id, id);
+CREATE INDEX IF NOT EXISTS idx_finance_ledger_beneficiary
+  ON finance_ledger (beneficiary_type, beneficiary_id, id);
+CREATE INDEX IF NOT EXISTS idx_finance_ledger_group
+  ON finance_ledger (event_group);
+
+-- Versements : modèle et états seulement (aucun prestataire
+-- branché, aucune dépense) en attendant la décision de Riad et
+-- l'ouverture de la compagnie. Un écriture du journal ne peut
+-- entrer que dans un seul versement (anti-double-paie).
+CREATE TABLE IF NOT EXISTS payout_batches (
+  id SERIAL PRIMARY KEY,
+  beneficiary_type TEXT NOT NULL
+    CHECK (beneficiary_type IN ('merchant', 'courier')),
+  beneficiary_id INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending_approval'
+    CHECK (status IN
+      ('pending_approval', 'approved', 'paid', 'failed', 'cancelled')),
+  total_cents INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'CAD',
+  external_reference TEXT,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payout_items (
+  id SERIAL PRIMARY KEY,
+  payout_batch_id INTEGER NOT NULL
+    REFERENCES payout_batches(id) ON DELETE CASCADE,
+  ledger_entry_id INTEGER NOT NULL UNIQUE
+    REFERENCES finance_ledger(id) ON DELETE CASCADE,
+  amount_cents INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Offres batching : détail de rémunération figé à la proposition
+-- (livraison / pourboire / complément / garanti), earnings_cents
+-- historique = total garanti.
+ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS delivery_fee_cents INTEGER;
+ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS tip_cents INTEGER;
+ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS complement_cents INTEGER;
+ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS guaranteed_cents INTEGER;

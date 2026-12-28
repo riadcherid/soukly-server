@@ -53,7 +53,7 @@ test('batching config : défauts Riad et bornes', () => {
     avg_speed_kmh: 500,
   });
   assert.equal(wild.mode, 'auto');
-  assert.equal(wild.modes.normal.max_orders, 8);
+  assert.equal(wild.modes.normal.max_orders, 4); // plafond absolu finance v1.0
   assert.equal(wild.modes.normal.max_added_delay_minutes, 0);
   assert.equal(wild.avg_speed_kmh, 80);
 });

@@ -226,7 +226,7 @@ courierRouter.get('/courier/deliveries', requireCourier, requireCourierBusiness,
     req.courier.id,
   );
   // Sans code de remise ni commission (défauts du sérialiseur).
-  const orders = await serializeOrdersWithItems(rows);
+  const orders = await serializeOrdersWithItems(rows, { includeCourierPay: true });
   return res.json({ ok: true, orders });
 });
 
@@ -298,7 +298,18 @@ courierRouter.post(
       }
       return res.status(409).json({ ok: false, error: 'request_closed' });
     }
-    const full = await loadOrderWithItems(id);
+    // Garantie livreur figée transférée au journal (idempotent).
+    try {
+      const finance = await import('./finance-core.js');
+      const { transaction } = await import('./db.js');
+      await transaction(async (db) => {
+        const row = await db.get('SELECT * FROM orders WHERE id = $1', id);
+        await finance.recordCourierAssignment(db, row, req.courier.id);
+      });
+    } catch (err) {
+      console.error('[finance] assignment ledger :', err.message);
+    }
+    const full = await loadOrderWithItems(id, { includeCourierPay: true });
     notifyCourierRequestAccepted(
       full,
       req.courier.name || req.courier.username,

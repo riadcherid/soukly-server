@@ -67,7 +67,7 @@ export function normalizeBatchingConfig(raw) {
   for (const mode of BATCHING_MODES) {
     modes[mode] = {
       max_orders: Math.round(num(c.modes?.[mode]?.max_orders,
-        d.modes[mode].max_orders, { min: 1, max: 8 })),
+        d.modes[mode].max_orders, { min: 1, max: 4 })),
       max_added_delay_minutes: num(
         c.modes?.[mode]?.max_added_delay_minutes,
         d.modes[mode].max_added_delay_minutes, { min: 0, max: 60 }),
@@ -168,7 +168,7 @@ function* permutations(items) {
 /// ramassages (sauf commandes déjà récupérées) et livraisons,
 /// ramassage toujours avant sa livraison. Recherche exhaustive
 /// des permutations (max 4 commandes = 8 étapes, borné par la
-/// configuration max_orders <= 8 ; au-delà de 5 commandes on
+/// configuration max_orders <= 4 (plafond absolu finance v1.0) ; au-delà de 5 commandes on
 /// retombe sur un glouton plus proche voisin pour rester rapide).
 /// Objectif : minimiser la somme des heures de livraison +
 /// pénalité forte par minute de dépassement d'échéance.

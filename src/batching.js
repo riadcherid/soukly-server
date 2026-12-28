@@ -22,6 +22,10 @@ import {
   notifyCustomer,
 } from './notifications.js';
 import {
+  courierPayBreakdown,
+  recordCourierAssignment,
+} from './finance-core.js';
+import {
   chooseBatchingMode,
   evaluateCandidate,
   normalizeBatchingConfig,
@@ -55,12 +59,12 @@ async function saveBatchingConfig(config) {
   );
 }
 
-/// Revenu livreur d'une commande : frais de livraison + pourboire.
-/// (Modèle de paie à confirmer par Riad avant activation.)
+/// Revenu livreur garanti (finance v1.0) : 100 % livraison +
+/// 100 % pourboire + complément Soukly, figé au snapshot.
 export function courierEarningsCents(order) {
-  return (Number(order.delivery_fee_cents) || 0) +
-    (Number(order.tip_cents) || 0);
+  return courierPayBreakdown(order).guaranteed_cents;
 }
+export { courierPayBreakdown };
 
 function toMs(iso) {
   const t = iso ? new Date(iso).getTime() : NaN;
@@ -289,13 +293,19 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
         const inserted = await tx.run(
           `INSERT INTO batching_offers
              (order_id, courier_id, status, mode, added_delay_minutes,
-              detour_km, earnings_cents, route, expires_at, created_at)
-           VALUES ($1, $2, 'proposed', $3, $4, $5, $6, $7::jsonb, $8, $9)
+              detour_km, earnings_cents, route, expires_at, created_at,
+              delivery_fee_cents, tip_cents, complement_cents,
+              guaranteed_cents)
+           VALUES ($1, $2, 'proposed', $3, $4, $5, $6, $7::jsonb, $8, $9,
+                   $10, $11, $12, $6)
            RETURNING *`,
           row.id, courier.id, mode,
           evaluation.max_added_delay_minutes, evaluation.detour_km,
           courierEarningsCents(row),
           JSON.stringify(evaluation.plan.steps), expiresAt, nowIso,
+          courierPayBreakdown(row).delivery_fee_cents,
+          courierPayBreakdown(row).tip_cents,
+          courierPayBreakdown(row).complement_cents,
         );
         return inserted.rows[0];
       });
@@ -334,7 +344,19 @@ export async function maybeRunBatching() {
 /// Smart Batching est activé : nombre max du mode et capacité.
 export async function courierCanAcceptMore(courierId) {
   const config = await getBatchingConfig();
-  if (!config.enabled) return { ok: true };
+  if (!config.enabled) {
+    // Plafond absolu finance v1.0 : jamais une 5e commande
+    // simultanée, même batching désactivé / flux historique.
+    const active = await get(
+      `SELECT COUNT(*)::int AS n FROM orders
+        WHERE courier_id = $1 AND mode = 'livraison'
+          AND status = ANY($2)`,
+      courierId, ACTIVE_STATUSES,
+    );
+    return active.n >= 4
+      ? { ok: false, error: 'batching_max_orders', mode: 'shortage' }
+      : { ok: true };
+  }
   const now = Date.now();
   const pending = await loadPendingOrders({ all, get, run });
   const couriers = await loadEligibleCouriers({ all, get, run }, config, now);
@@ -393,6 +415,7 @@ async function assignOrderToCourier(tx, {
     courier.id, nowIso, order.id,
   );
   if (updated.rows.length === 0) return false;
+  await recordCourierAssignment(tx, order, courier.id);
   await tx.run(
     `INSERT INTO batching_assignments
        (order_id, courier_id, mode, assigned_via, added_delay_minutes,
@@ -441,6 +464,7 @@ batchingRouter.get(
       orders.push({
         ...full,
         earnings_cents: courierEarningsCents(row),
+        pay_breakdown: courierPayBreakdown(row),
         estimated_delivery_at: plan?.deliveries?.[row.id]
           ? new Date(plan.deliveries[row.id]).toISOString()
           : row.estimated_delivery_at ?? null,
@@ -464,6 +488,15 @@ batchingRouter.get(
         ? null : Number(row.added_delay_minutes),
       detour_km: row.detour_km == null ? null : Number(row.detour_km),
       earnings_cents: row.offer_earnings_cents,
+      pay_breakdown: {
+        delivery_fee_cents: row.delivery_fee_cents ?? null,
+        tip_cents: row.tip_cents ?? null,
+        complement_cents: row.complement_cents ?? null,
+        guaranteed_cents: row.guaranteed_cents ?? row.offer_earnings_cents,
+      },
+      lot_total_guaranteed_cents:
+        orders.reduce((sum, o) => sum + o.earnings_cents, 0) +
+        (row.guaranteed_cents ?? row.offer_earnings_cents),
       expires_at: row.offer_expires_at,
       route: row.route ?? [],
       order: publicCourierRequestOrder(row),
@@ -876,6 +909,18 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
         availableCouriers: couriers.filter((c) => c.position).length,
         pendingOrders: pending.length, config,
       });
+      // Plafond absolu 4 : même l'attribution manuelle forcée
+      // ne crée jamais une 5e commande simultanée.
+      const activeCount = await tx.get(
+        `SELECT COUNT(*)::int AS n FROM orders
+          WHERE courier_id = $1 AND mode = 'livraison'
+            AND status = ANY($2)`,
+        courierId, ACTIVE_STATUSES,
+      );
+      if (activeCount.n >= 4) {
+        return { status: 409, error: 'batching_max_orders',
+          reasons: ['max_orders_reached'] };
+      }
       const evaluation = evaluateCandidate({
         courier,
         activeOrders: courier.active_orders,

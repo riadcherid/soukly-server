@@ -29,6 +29,17 @@ import {
   requireMerchantBusiness,
 } from './merchants.js';
 import { normalizeCountry } from './address.js';
+import {
+  computePricing,
+  createQuoteRecord,
+  courierPayBreakdown,
+  estimateDistanceMeters,
+  getActivePricing,
+  orderCreatedLedgerEntries,
+  pricingPayloadHash,
+  recordCourierAssignment,
+  writeLedgerGroup,
+} from './finance-core.js';
 import { rateLimit } from './rate-limit.js';
 
 const ORDER_STATUSES = ['recue', 'en_preparation', 'prete', 'en_livraison', 'terminee', 'annulee'];
@@ -273,7 +284,7 @@ function publicItem(row) {
 function publicOrder(
   row,
   items,
-  { includeHandoverCode = false, includeCommission = false, includeTracking = false } = {},
+  { includeHandoverCode = false, includeCommission = false, includeTracking = false, includeCourierPay = false } = {},
 ) {
   return {
     id: row.id,
@@ -305,6 +316,16 @@ function publicOrder(
     delivery_fee_cents: row.delivery_fee_cents,
     service_fee_cents: row.service_fee_cents,
     tip_cents: row.tip_cents,
+    subtotal_products_cents: row.subtotal_products_cents ?? null,
+    pricing_version_id: row.pricing_version_id ?? null,
+    distance_meters: row.distance_meters ?? null,
+    distance_is_estimate: row.distance_is_estimate === true,
+    merchant_net_cents: includeCommission
+      ? (row.merchant_net_cents ?? null) : undefined,
+    complement_cents: includeCourierPay
+      ? (row.complement_cents ?? 0) : undefined,
+    courier_guaranteed_cents: includeCourierPay || includeCommission
+      ? (row.courier_guaranteed_cents ?? null) : undefined,
     tps_cents: row.tps_cents ?? 0,
     tvq_cents: row.tvq_cents ?? 0,
     deposit_cents: row.deposit_cents ?? 0,
@@ -479,6 +500,49 @@ async function recomputeTotals(db, order) {
       final_total_cents: allFinalManual ? itemsTotal : null,
     };
   }
+  // Finance v1.0 : si le sous-total change (pesée, article
+  // manquant/remplacé), commission et service sont recalculés
+  // avec les paramètres FIGÉS du snapshot et l'écart est
+  // journalisé en écritures d'ajustement équilibrées. Le
+  // snapshot initial n'est jamais réécrit : l'ajustement est
+  // appendu dans snapshot.adjustments.
+  let deliveryFee = order.delivery_fee_cents;
+  let serviceFee = order.service_fee_cents;
+  let commissionCents = order.commission_cents;
+  let merchantNet = order.merchant_net_cents;
+  let platformGross = order.platform_gross_cents;
+  const snap = order.finance_snapshot
+    ? (typeof order.finance_snapshot === 'string'
+      ? JSON.parse(order.finance_snapshot) : order.finance_snapshot)
+    : null;
+  let adjusted = null;
+  if (snap && itemsTotal > 0 && snap.params) {
+    adjusted = computePricing({
+      subtotalProductsCents: itemsTotal,
+      distanceMeters: snap.distance_meters,
+      tipCents: snap.tip_cents,
+      mode: snap.mode,
+      params: snap.params,
+      commissionBpsOverride: snap.commission_bps ?? 0,
+    });
+    if (snap.distance_source === 'legacy_zone') {
+      adjusted = {
+        ...adjusted,
+        delivery_fee_cents: snap.delivery_fee_cents,
+        courier_guaranteed_cents: snap.delivery_fee_cents +
+          snap.tip_cents + snap.complement_cents,
+        customer_pre_tax_cents: itemsTotal + adjusted.service_fee_cents +
+          snap.delivery_fee_cents + snap.tip_cents,
+      };
+    }
+    serviceFee = adjusted.service_fee_cents;
+    deliveryFee = adjusted.delivery_fee_cents;
+    commissionCents = snap.commission_bps == null
+      ? null : adjusted.commission_cents;
+    merchantNet = snap.commission_bps == null
+      ? itemsTotal : adjusted.merchant_net_cents;
+    platformGross = adjusted.platform_gross_cents;
+  }
   const taxes = computeOrderTaxes(
     items.map((it) => ({
       categoryKey: it.category_key,
@@ -488,18 +552,80 @@ async function recomputeTotals(db, order) {
       quantity: it.quantity,
       lineTotalCents: it.line_total_cents,
     })),
-    order.delivery_fee_cents,
-    order.service_fee_cents,
+    deliveryFee,
+    serviceFee,
   );
   const deposit = computeOrderDeposit(items);
-  const total = itemsTotal + order.delivery_fee_cents + order.service_fee_cents + order.tip_cents + taxes.tps_cents + taxes.tvq_cents + deposit;
+  const total = itemsTotal + deliveryFee + serviceFee + order.tip_cents + taxes.tps_cents + taxes.tvq_cents + deposit;
   const allFinal = items.length > 0 && items.every((it) => it.status !== 'a_collecter');
+  if (adjusted) {
+    const prev = {
+      total: order.total_cents,
+      merchant_net: order.merchant_net_cents ?? snap.merchant_net_cents,
+      platform: (order.platform_gross_cents ?? snap.platform_gross_cents) -
+        snap.complement_cents,
+      taxes: (order.tps_cents || 0) + (order.tvq_cents || 0),
+      deposit: order.deposit_cents || 0,
+      courier: snap.courier_guaranteed_cents,
+    };
+    const nextPlatform = platformGross - snap.complement_cents;
+    const deltas = {
+      customer: -(total - prev.total),
+      merchant: merchantNet - prev.merchant_net,
+      platform: nextPlatform - prev.platform,
+      taxes: (taxes.tps_cents + taxes.tvq_cents) - prev.taxes,
+      deposit: deposit - prev.deposit,
+      courier: adjusted.courier_guaranteed_cents - prev.courier,
+    };
+    if (Object.values(deltas).some((d) => d !== 0)) {
+      const adjKey = `order:${order.id}:adjust:${itemsTotal}:${total}:${serviceFee}:${commissionCents}`;
+      await writeLedgerGroup(db, {
+        eventGroup: adjKey,
+        orderId: order.id,
+        entries: [
+          { event_key: `${adjKey}:customer`, entry_type: 'adjustment',
+            beneficiary_type: 'customer', beneficiary_id: order.customer_id,
+            amount_cents: deltas.customer },
+          { event_key: `${adjKey}:merchant`, entry_type: 'adjustment',
+            beneficiary_type: 'merchant', beneficiary_id: order.merchant_id,
+            amount_cents: deltas.merchant },
+          { event_key: `${adjKey}:platform`, entry_type: 'adjustment',
+            beneficiary_type: 'platform', beneficiary_id: null,
+            amount_cents: deltas.platform },
+          { event_key: `${adjKey}:taxes`, entry_type: 'adjustment',
+            beneficiary_type: 'taxes', beneficiary_id: null,
+            amount_cents: deltas.taxes },
+          { event_key: `${adjKey}:deposit`, entry_type: 'adjustment',
+            beneficiary_type: 'deposit', beneficiary_id: null,
+            amount_cents: deltas.deposit },
+          { event_key: `${adjKey}:courier`, entry_type: 'adjustment',
+            beneficiary_type: 'courier', beneficiary_id: order.courier_id ?? null,
+            amount_cents: deltas.courier },
+        ],
+        metadata: { reason: 'collection_recompute' },
+      });
+      snap.adjustments = [...(snap.adjustments || []), {
+        at: new Date().toISOString(),
+        subtotal_products_cents: itemsTotal,
+        commission_cents: commissionCents,
+        service_fee_cents: serviceFee,
+        total_cents: total,
+      }];
+    }
+  }
   await db.run(
     `UPDATE orders SET total_cents = $1, final_total_cents = $2,
-       tps_cents = $3, tvq_cents = $4, deposit_cents = $5, updated_at = $6
+       tps_cents = $3, tvq_cents = $4, deposit_cents = $5, updated_at = $6,
+       service_fee_cents = $8, commission_cents = $9,
+       subtotal_products_cents = $10, merchant_net_cents = $11,
+       platform_gross_cents = $12,
+       finance_snapshot = COALESCE($13::jsonb, finance_snapshot)
      WHERE id = $7`,
     total, allFinal ? total : null, taxes.tps_cents, taxes.tvq_cents, deposit,
-    new Date().toISOString(), order.id,
+    new Date().toISOString(), order.id, serviceFee, commissionCents,
+    snap ? itemsTotal : order.subtotal_products_cents ?? null,
+    merchantNet, platformGross,
+    snap ? JSON.stringify(snap) : null,
   );
   return { total, final_total_cents: allFinal ? total : null };
 }
@@ -535,6 +661,305 @@ async function advanceCollectionStatus(db, orderId, currentStatus) {
 
 export const ordersRouter = Router();
 
+/// Préparation commune devis + checkout (finance v1.0) :
+/// valide panier/adresse/zone, calcule lignes, distance estimée,
+/// snapshot financier, taxes et consigne — tout côté serveur.
+/// Renvoie { error, status, ... } ou les données figées.
+async function prepareCheckout(body, customer) {
+  const boundsError = validateOrderBounds(body);
+  if (boundsError) return { error: boundsError, status: 400 };
+  const mode = body.mode;
+  if (mode !== 'livraison' && mode !== 'cueillette') {
+    return { error: 'mode_invalid', status: 400 };
+  }
+  const payment = validatePaymentMethod(body);
+  if (payment.error) return { error: payment.error, status: 400 };
+
+  const postal_code = String(body.postal_code || '').trim();
+  const zone = quoteFees({ postal_code, mode });
+  const deliveryError = validateDeliveryDetails(body, mode, customer.phone);
+  if (deliveryError) {
+    return {
+      error: deliveryError,
+      status: deliveryError === 'delivery_out_of_zone' ? 422 : 400,
+    };
+  }
+
+  const hasLat = body.latitude != null && body.latitude !== '';
+  const hasLng = body.longitude != null && body.longitude !== '';
+  let deliveryLat = null;
+  let deliveryLng = null;
+  if (mode === 'livraison' && (hasLat || hasLng)) {
+    const lat = Number(body.latitude);
+    const lng = Number(body.longitude);
+    if (!hasLat || !hasLng || !Number.isFinite(lat) || !Number.isFinite(lng) ||
+        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return { error: 'position_invalid', status: 400 };
+    }
+    if (!isInDeliveryArea(lat, lng)) {
+      return { error: 'delivery_out_of_zone', status: 422 };
+    }
+    deliveryLat = lat;
+    deliveryLng = lng;
+  }
+
+  const tip = mode === 'livraison'
+    ? Math.max(0, Math.floor(Number(body.tip_cents) || 0))
+    : 0;
+  const items = body.items;
+  const productIds = [
+    ...new Set(items.map((it) => Number(it?.product_id))
+      .filter((n) => Number.isInteger(n) && n > 0)),
+  ];
+  const productRows = productIds.length
+    ? await all('SELECT * FROM products WHERE id = ANY($1)', productIds)
+    : [];
+  const productsById = new Map(productRows.map((row) => [row.id, row]));
+  const lines = [];
+  for (const item of items) {
+    const product_id = Number(item?.product_id);
+    const product = productsById.get(product_id);
+    if (!product) return { error: 'product_not_found', status: 400, product_id };
+    if (!product.available || product.price_cents <= 0) {
+      return { error: 'product_unavailable', status: 400, product_id };
+    }
+    let quantity = 1;
+    let weight_grams = null;
+    let line_total;
+    if (product.sold_by_weight) {
+      weight_grams = Number(item?.weight_grams);
+      if (!Number.isInteger(weight_grams) ||
+          weight_grams < WEIGHT_MIN_G || weight_grams > WEIGHT_MAX_G) {
+        return {
+          error: 'weight_invalid', status: 400, product_id,
+          weight_min_g: WEIGHT_MIN_G, weight_max_g: WEIGHT_MAX_G,
+        };
+      }
+      line_total = Math.round((weight_grams * product.price_cents) / 1000);
+    } else {
+      quantity = Math.floor(Number(item?.quantity) || 1);
+      if (!Number.isInteger(quantity) || quantity < 1 ||
+          quantity > ORDER_LIMITS.maxQuantityPerLine) {
+        return { error: 'quantity_invalid', status: 400, product_id };
+      }
+      line_total = quantity * product.price_cents;
+    }
+    lines.push({
+      product_id: product.id,
+      product_name: product.name,
+      categoryKey: product.category_key,
+      soldByWeight: product.sold_by_weight === true,
+      prepared: product.prepared === true,
+      taxExempt: product.tax_exempt === true,
+      depositCents: product.deposit_cents ?? 0,
+      purchasePriceCents: product.purchase_price_cents ?? 0,
+      merchantId: product.merchant_id ?? null,
+      quantity,
+      weight_grams,
+      unit_price_cents: product.price_cents,
+      line_total_cents: line_total,
+    });
+  }
+
+  const merchantIds = new Set(lines.map((l) => l.merchantId));
+  if (merchantIds.size > 1) return { error: 'mixed_merchants', status: 400 };
+  const merchantId = lines[0]?.merchantId ?? null;
+  const itemsTotal = lines.reduce((sum, l) => sum + l.line_total_cents, 0);
+  if (itemsTotal <= 0) return { error: 'items_required', status: 400 };
+
+  const pricing = await getActivePricing();
+  if (!pricing.params.pricing_enabled) {
+    return { error: 'pricing_disabled', status: 503 };
+  }
+
+  let merchant = null;
+  let finance;
+  let distanceMeters = null;
+  let distanceSource = null;
+  if (merchantId != null) {
+    merchant = await get('SELECT * FROM merchants WHERE id = $1', merchantId);
+    if (!merchant || merchant.status !== 'approuve' ||
+        !isMerchantProfileComplete(merchant) ||
+        !merchant.email_verified_at || !merchant.phone_verified_at ||
+        merchant.suspended_at) {
+      return { error: 'merchant_unavailable', status: 400 };
+    }
+    if (merchant.is_open === false) {
+      return { error: 'merchant_closed', status: 409 };
+    }
+    if (mode === 'livraison') {
+      // Prix par distance : coordonnées commerce ET client
+      // exigées, estimation explicite (vol d'oiseau × facteur
+      // routier). Sans coordonnées, aucun prix inventé.
+      if (deliveryLat == null || merchant.latitude == null ||
+          merchant.longitude == null) {
+        return { error: 'distance_unavailable', status: 422 };
+      }
+      distanceMeters = estimateDistanceMeters(
+        { lat: Number(merchant.latitude), lng: Number(merchant.longitude) },
+        { lat: deliveryLat, lng: deliveryLng },
+        pricing.params,
+      );
+      distanceSource = 'haversine_road_factor_estimate';
+      if (merchant.delivery_radius_km != null &&
+          distanceMeters / 1000 > Number(merchant.delivery_radius_km)) {
+        return {
+          error: 'delivery_unavailable', status: 422,
+          distance_km: Math.round(distanceMeters / 10) / 100,
+        };
+      }
+    }
+    finance = computePricing({
+      subtotalProductsCents: itemsTotal,
+      distanceMeters,
+      tipCents: tip,
+      mode,
+      params: pricing.params,
+      commissionBpsOverride: merchant.commission_bps_override ?? null,
+    });
+  } else {
+    // Catalogue historique sans commerce : hors marketplace,
+    // grille de zone historique conservée et identifiée comme
+    // telle, aucune commission. Service v1.0 quand même.
+    const legacyDelivery = mode === 'cueillette' ? 0
+      : { 'saint-laurent': 299, montreal: 499, laval: 799 }[zone.delivery_zone];
+    if (mode === 'livraison' && legacyDelivery == null) {
+      return { error: 'delivery_out_of_zone', status: 422 };
+    }
+    const base = computePricing({
+      subtotalProductsCents: itemsTotal,
+      tipCents: 0, mode: 'cueillette', params: pricing.params,
+      commissionBpsOverride: 0,
+    });
+    const complement = mode === 'livraison'
+      ? Math.max(0, pricing.params.courier_tip_floor_cents - tip) : 0;
+    finance = {
+      ...base,
+      mode,
+      commission_bps: null,
+      commission_cents: null,
+      delivery_fee_cents: legacyDelivery,
+      tip_cents: tip,
+      complement_cents: complement,
+      courier_guaranteed_cents: legacyDelivery + tip + complement,
+      merchant_net_cents: itemsTotal,
+      platform_gross_cents: base.service_fee_cents,
+      platform_contribution_cents: base.service_fee_cents - complement,
+      customer_pre_tax_cents:
+        itemsTotal + base.service_fee_cents + legacyDelivery + tip,
+      distance_meters: null,
+    };
+    distanceSource = 'legacy_zone';
+  }
+
+  const taxes = computeOrderTaxes(
+    lines.map((l) => ({
+      categoryKey: l.categoryKey,
+      soldByWeight: l.soldByWeight,
+      prepared: l.prepared,
+      taxExempt: l.taxExempt,
+      quantity: l.quantity,
+      lineTotalCents: l.line_total_cents,
+    })),
+    finance.delivery_fee_cents,
+    finance.service_fee_cents,
+  );
+  const deposit = computeOrderDeposit(lines.map((l) => ({
+    deposit_cents: l.depositCents,
+    quantity: l.quantity,
+    status: 'a_collecter',
+    replacement_product_id: null,
+  })));
+  const total = finance.customer_pre_tax_cents +
+    taxes.tps_cents + taxes.tvq_cents + deposit;
+
+  // Prix injecté par le client : rejeté s'il ne correspond pas
+  // au calcul serveur (FIN-08), jamais utilisé comme vérité.
+  const injected = [
+    ['total_cents', total],
+    ['estimated_total_cents', total],
+    ['delivery_fee_cents', finance.delivery_fee_cents],
+    ['service_fee_cents', finance.service_fee_cents],
+    ['commission_cents', finance.commission_cents],
+  ];
+  for (const [field, expected] of injected) {
+    if (body[field] != null && Number(body[field]) !== expected) {
+      return { error: 'price_mismatch', status: 400, field };
+    }
+  }
+
+  const snapshot = {
+    ...finance,
+    pricing_version: pricing.version,
+    pricing_version_id: pricing.id,
+    merchant_id: merchantId,
+    payment_method: payment.payment_method,
+    distance_source: distanceSource,
+    distance_is_estimate: distanceSource ===
+      'haversine_road_factor_estimate',
+    tps_cents: taxes.tps_cents,
+    tvq_cents: taxes.tvq_cents,
+    deposit_cents: deposit,
+    total_cents: total,
+  };
+  return {
+    mode, payment, postal_code, zone, lines, merchant, merchantId,
+    itemsTotal, finance, taxes, deposit, total, snapshot, pricing,
+    deliveryLat, deliveryLng, distanceMeters, distanceSource, tip,
+  };
+}
+
+/// Vue publique d'un devis/snapshot financier (client) : lignes
+/// de prix complètes, complément livreur NON présenté comme un
+/// frais client.
+export function publicQuote(snapshot) {
+  return {
+    currency: 'CAD',
+    subtotal_products_cents: snapshot.subtotal_products_cents,
+    service_fee_cents: snapshot.service_fee_cents,
+    delivery_fee_cents: snapshot.delivery_fee_cents,
+    tip_cents: snapshot.tip_cents,
+    tps_cents: snapshot.tps_cents,
+    tvq_cents: snapshot.tvq_cents,
+    deposit_cents: snapshot.deposit_cents,
+    total_cents: snapshot.total_cents,
+    distance_meters: snapshot.distance_meters,
+    distance_is_estimate: snapshot.distance_is_estimate,
+    pricing_version: snapshot.pricing_version,
+  };
+}
+
+
+// POST /api/pricing/quote — devis serveur à durée limitée
+// (finance v1.0) : mêmes calculs que le checkout, snapshot
+// figé, consommé une seule fois par POST /api/orders.
+ordersRouter.post(
+  '/pricing/quote',
+  requireAuth, requireVerifiedCustomer,
+  async (req, res) => {
+    const body = req.body || {};
+    const prepared = await prepareCheckout(body, req.customer);
+    if (prepared.error) {
+      const { error, status, ...extra } = prepared;
+      return res.status(status).json({ ok: false, error, ...extra });
+    }
+    const quote = await createQuoteRecord({ run }, {
+      customerId: req.customer.id,
+      merchantId: prepared.merchantId,
+      payloadHash: pricingPayloadHash(orderPayloadHash(body)),
+      pricingVersionId: prepared.pricing.id,
+      snapshot: prepared.snapshot,
+      ttlSeconds: prepared.pricing.params.quote_ttl_seconds,
+    });
+    return res.status(201).json({
+      ok: true,
+      quote_id: quote.id,
+      expires_at: quote.expires_at,
+      quote: publicQuote(prepared.snapshot),
+    });
+  },
+);
+
 // POST /api/orders — créer une commande (client connecté).
 // Étape 2 : payment_method cash|debit (défaut cash) ; commande
 // d'un commerce = commerce approuvé, profil complet ET ouvert,
@@ -569,241 +994,52 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
       return res.status(200).json({ ok: true, order: full, idempotent_replay: true });
     }
   }
-  const boundsError = validateOrderBounds(body);
-  if (boundsError) {
-    return res.status(400).json({ ok: false, error: boundsError });
+  const prepared = await prepareCheckout(body, req.customer);
+  if (prepared.error) {
+    const { error, status, ...extra } = prepared;
+    return res.status(status).json({ ok: false, error, ...extra });
   }
-  const mode = body.mode;
-  if (mode !== 'livraison' && mode !== 'cueillette') {
-    return res.status(400).json({ ok: false, error: 'mode_invalid' });
-  }
-  const payment = validatePaymentMethod(body);
-  if (payment.error) {
-    return res.status(400).json({ ok: false, error: payment.error });
-  }
+  const {
+    mode, payment, postal_code, zone, lines, merchant, merchantId,
+    finance, taxes, deposit, total, snapshot,
+    deliveryLat, deliveryLng, distanceMeters, distanceSource, tip,
+  } = prepared;
+  const fees = {
+    delivery_fee_cents: finance.delivery_fee_cents,
+    service_fee_cents: finance.service_fee_cents,
+    delivery_zone: mode === 'cueillette' ? 'cueillette'
+      : merchantId != null ? 'distance' : zone.delivery_zone,
+  };
+  const deliveryDistanceKm = distanceMeters == null
+    ? null : Math.round(distanceMeters / 10) / 100;
+  const commissionPct = finance.commission_bps == null
+    ? null : finance.commission_bps / 100;
+  const commissionCents = finance.commission_cents;
 
-  const postal_code = String(body.postal_code || '').trim();
-  let fees = quoteFees({ postal_code, mode });
-  // B01 : adresse complète + zone pilote + téléphone, validés
-  // côté serveur avant tout calcul (jamais de commande hors zone
-  // ou sans adresse de livraison).
-  const deliveryError = validateDeliveryDetails(body, mode, req.customer.phone);
-  if (deliveryError) {
-    const status = deliveryError === 'delivery_out_of_zone' ? 422 : 400;
-    return res.status(status).json({ ok: false, error: deliveryError });
-  }
-
-  if (mode === 'livraison' &&
-      (body.latitude != null && body.latitude !== '' ||
-       body.longitude != null && body.longitude !== '')) {
-    const lat = Number(body.latitude);
-    const lng = Number(body.longitude);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
-        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-      return res.status(400).json({ ok: false, error: 'position_invalid' });
+  let quoteId = null;
+  if (body.quote_id != null && body.quote_id !== '') {
+    quoteId = String(body.quote_id);
+    const quote = await get(
+      'SELECT * FROM pricing_quotes WHERE id = $1', quoteId,
+    );
+    if (!quote || quote.customer_id !== req.customer.id) {
+      return res.status(404).json({ ok: false, error: 'quote_not_found' });
     }
-    if (!isInDeliveryArea(lat, lng)) {
-      return res.status(422).json({ ok: false, error: 'delivery_out_of_zone' });
+    if (quote.consumed_order_id) {
+      return res.status(409).json({ ok: false, error: 'quote_consumed' });
     }
-  }
-
-  const tip_cents = Math.max(0, Math.floor(Number(body.tip_cents) || 0));
-  // Pourboire en livraison seulement (comme dans l'appli web).
-  const tip = mode === 'livraison' ? tip_cents : 0;
-
-  const items = body.items;
-  if (!Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ ok: false, error: 'items_required' });
-  }
-
-  // Validation des articles et calcul des lignes. Produits chargés
-  // en UNE requête (audit : avant, une requête par article).
-  const productIds = [
-    ...new Set(items.map((it) => Number(it?.product_id)).filter((n) => Number.isInteger(n) && n > 0)),
-  ];
-  const productRows = productIds.length
-    ? await all('SELECT * FROM products WHERE id = ANY($1)', productIds)
-    : [];
-  const productsById = new Map(productRows.map((row) => [row.id, row]));
-  const lines = [];
-  for (const item of items) {
-    const product_id = Number(item?.product_id);
-    const product = productsById.get(product_id);
-    if (!product) {
-      return res.status(400).json({ ok: false, error: 'product_not_found', product_id });
+    if (new Date(quote.expires_at).getTime() < Date.now()) {
+      return res.status(409).json({ ok: false, error: 'quote_expired' });
     }
-    if (!product.available || product.price_cents <= 0) {
-      return res.status(400).json({ ok: false, error: 'product_unavailable', product_id });
-    }
-
-    let quantity = 1;
-    let weight_grams = null;
-    let line_total;
-    if (product.sold_by_weight) {
-      weight_grams = Number(item?.weight_grams);
-      if (!Number.isInteger(weight_grams) || weight_grams < WEIGHT_MIN_G || weight_grams > WEIGHT_MAX_G) {
-        return res.status(400).json({
-          ok: false, error: 'weight_invalid', product_id,
-          weight_min_g: WEIGHT_MIN_G, weight_max_g: WEIGHT_MAX_G,
-        });
-      }
-      // Prix stocké au kg : total estimé sur le poids entier entré.
-      line_total = Math.round((weight_grams * product.price_cents) / 1000);
-    } else {
-      quantity = Math.floor(Number(item?.quantity) || 1);
-      if (
-        !Number.isInteger(quantity) ||
-        quantity < 1 ||
-        quantity > ORDER_LIMITS.maxQuantityPerLine
-      ) {
-        return res.status(400).json({ ok: false, error: 'quantity_invalid', product_id });
-      }
-      line_total = quantity * product.price_cents;
-    }
-    lines.push({
-      product_id: product.id,
-      product_name: product.name,
-      categoryKey: product.category_key,
-      soldByWeight: product.sold_by_weight === true,
-      prepared: product.prepared === true,
-      taxExempt: product.tax_exempt === true,
-      depositCents: product.deposit_cents ?? 0,
-      // Prix d'achat figé sur la ligne (v0.7.14) : la marge historique
-      // reste exacte même si le prix d'achat du produit change ensuite.
-      purchasePriceCents: product.purchase_price_cents ?? 0,
-      merchantId: product.merchant_id ?? null,
-      quantity,
-      weight_grams,
-      unit_price_cents: product.price_cents,
-      line_total_cents: line_total,
-    });
-  }
-
-  // Marketplace (étape 1) : une commande = un seul commerce. Les
-  // produits historiques (merchant_id NULL) restent commandables
-  // comme avant ; mélanger deux commerces (ou historique + commerce)
-  // est refusé proprement.
-  const merchantIds = new Set(lines.map((l) => l.merchantId));
-  if (merchantIds.size > 1) {
-    return res.status(400).json({ ok: false, error: 'mixed_merchants' });
-  }
-  const merchantId = lines[0]?.merchantId ?? null;
-
-  // Un commerce ne reçoit des commandes que s'il est approuvé ET
-  // son profil complet (légal + TPS/TVQ + banque, Riad 2026-12-24)
-  // ET ouvert (étape 2 : is_open, réglé par le commerce lui-même).
-  let merchant = null;
-  let deliveryDistanceKm = null;
-  // Smart Batching : coordonnées de livraison validées (zone
-  // pilote) stockées sur la commande ; ramassage = commerce.
-  let deliveryLat = null;
-  let deliveryLng = null;
-  if (merchantId != null) {
-    merchant = await get('SELECT * FROM merchants WHERE id = $1', merchantId);
-    if (
-      !merchant ||
-      merchant.status !== 'approuve' ||
-      !isMerchantProfileComplete(merchant) ||
-      // Auth v22 : double vérification courriel + téléphone et
-      // non suspendu (les commerces d'avant la v22 sont marqués
-      // vérifiés à la migration).
-      !merchant.email_verified_at ||
-      !merchant.phone_verified_at ||
-      merchant.suspended_at
-    ) {
-      return res.status(400).json({ ok: false, error: 'merchant_unavailable' });
-    }
-    if (merchant.is_open === false) {
-      return res.status(409).json({ ok: false, error: 'merchant_closed' });
-    }
-    // Frais par distance (paliers fees.js) quand le client envoie
-    // sa position et que le commerce est géolocalisé. Position
-    // partielle ou invalide = refus clair, pas de repli silencieux ;
-    // commerce sans coordonnées = repli honnête sur les frais par
-    // code postal déjà calculés. Cueillette : aucun frais, la
-    // position est ignorée.
-    const hasLat = body.latitude != null && body.latitude !== '';
-    const hasLng = body.longitude != null && body.longitude !== '';
-    if (mode === 'livraison' && (hasLat || hasLng)) {
-      const lat = Number(body.latitude);
-      const lng = Number(body.longitude);
-      if (
-        !hasLat || !hasLng ||
-        !Number.isFinite(lat) || lat < -90 || lat > 90 ||
-        !Number.isFinite(lng) || lng < -180 || lng > 180
-      ) {
-        return res.status(400).json({ ok: false, error: 'position_invalid' });
-      }
-      // B01 : coordonnées incohérentes avec la zone pilote refusées,
-      // même avec un code postal valide.
-      if (!isInDeliveryArea(lat, lng)) {
-        return res.status(422).json({ ok: false, error: 'delivery_out_of_zone' });
-      }
-      deliveryLat = lat;
-      deliveryLng = lng;
-      if (merchant.latitude != null && merchant.longitude != null) {
-        const distanceKm = haversineKm(
-          Number(merchant.latitude), Number(merchant.longitude), lat, lng,
-        );
-        const quote = quoteDistanceFee(
-          distanceKm,
-          merchant.delivery_radius_km == null
-            ? null
-            : Number(merchant.delivery_radius_km),
-        );
-        if (!quote.deliverable) {
-          return res.status(422).json({
-            ok: false,
-            error: 'delivery_unavailable',
-            distance_km: quote.distance_km,
-          });
-        }
-        deliveryDistanceKm = quote.distance_km;
-        fees = {
-          ...fees,
-          delivery_fee_cents: quote.delivery_fee_cents,
-          delivery_zone: 'distance',
-        };
-      }
+    const expectedHash = pricingPayloadHash(orderPayloadHash(body));
+    const quoted = typeof quote.snapshot === 'string'
+      ? JSON.parse(quote.snapshot) : quote.snapshot;
+    if (quote.payload_hash !== expectedHash ||
+        quoted.total_cents !== total ||
+        quoted.pricing_version_id !== snapshot.pricing_version_id) {
+      return res.status(409).json({ ok: false, error: 'quote_stale' });
     }
   }
-
-  const itemsTotal = lines.reduce((sum, l) => sum + l.line_total_cents, 0);
-  // Commission figée (étape 2) : pct actuel du commerce appliqué
-  // au sous-total articles. Commande historique sans commerce :
-  // NULL / NULL, comme avant.
-  const commissionPct = merchant ? Number(merchant.commission_pct) : null;
-  const commissionCents = merchant
-    ? computeCommissionCents(itemsTotal, commissionPct)
-    : null;
-  // Taxes TPS/TVQ (source de vérité côté serveur) : par ligne selon
-  // rayon / poids / quantité, plus livraison et service. Le total
-  // estimé (et final) inclut les taxes. (Les lignes internes sont en
-  // snake_case : on les adapte au format attendu par computeOrderTaxes.)
-  const taxes = computeOrderTaxes(
-    lines.map((l) => ({
-      categoryKey: l.categoryKey,
-      soldByWeight: l.soldByWeight,
-      prepared: l.prepared,
-      taxExempt: l.taxExempt,
-      quantity: l.quantity,
-      lineTotalCents: l.line_total_cents,
-    })),
-    fees.delivery_fee_cents,
-    fees.service_fee_cents,
-  );
-  // Consigne estimée (tous les articles, comme les taxes) : 0,10 $ par
-  // contenant de boisson (ex. jus 10 ¢, paquet de 12 → 120 ¢). Jamais
-  // taxée : les taxes ci-dessus l'ignorent.
-  const deposit = computeOrderDeposit(
-    lines.map((l) => ({
-      deposit_cents: l.depositCents,
-      quantity: l.quantity,
-      status: 'a_collecter',
-      replacement_product_id: null,
-    })),
-  );
-  const total = itemsTotal + fees.delivery_fee_cents + fees.service_fee_cents + tip + taxes.tps_cents + taxes.tvq_cents + deposit;
   const now = new Date().toISOString();
 
   let order;
@@ -832,11 +1068,17 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
           delivery_distance_km, idempotency_key, idempotency_payload_hash,
           delivery_latitude, delivery_longitude,
           pickup_latitude, pickup_longitude,
+          pricing_version_id, quote_id, subtotal_products_cents,
+          complement_cents, courier_guaranteed_cents,
+          merchant_net_cents, platform_gross_cents,
+          distance_meters, distance_source, distance_is_estimate,
+          finance_snapshot,
           created_at, updated_at)
        VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10,
                $11, $12, $13, $14, $15, $15, $16, $17, $18, $19,
                $20, $21, $22, $23, $24, $26, $27, $28, $29, $30, $31,
-               $25, $25)
+               $32, $33, $34, $35, $36, $37, $38, $39, $40, $41,
+               $42::jsonb, $25, $25)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -854,6 +1096,11 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
       deliveryDistanceKm, now, idempotencyKey, payloadHash,
       deliveryLat, deliveryLng,
       merchant?.latitude ?? null, merchant?.longitude ?? null,
+      snapshot.pricing_version_id, quoteId,
+      finance.subtotal_products_cents, finance.complement_cents,
+      finance.courier_guaranteed_cents, finance.merchant_net_cents,
+      finance.platform_gross_cents, distanceMeters, distanceSource,
+      snapshot.distance_is_estimate, JSON.stringify(snapshot),
     );
     const created = result.rows[0];
     for (const l of lines) {
@@ -866,9 +1113,29 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
         l.unit_price_cents, l.line_total_cents, l.purchasePriceCents,
       );
     }
+      await writeLedgerGroup(db, {
+        eventGroup: `order:${created.id}:created`,
+        orderId: created.id,
+        entries: orderCreatedLedgerEntries(created, finance),
+        metadata: { pricing_version: snapshot.pricing_version },
+      });
+      if (quoteId) {
+        const consumed = await db.run(
+          `UPDATE pricing_quotes SET consumed_order_id = $1
+            WHERE id = $2 AND consumed_order_id IS NULL RETURNING id`,
+          created.id, quoteId,
+        );
+        if (consumed.rows.length === 0) {
+          throw Object.assign(
+            new Error('quote_consumed'), { code: 'quote_consumed' });
+        }
+      }
       return created;
     });
   } catch (err) {
+    if (err.code === 'quote_consumed') {
+      return res.status(409).json({ ok: false, error: 'quote_consumed' });
+    }
     // Course idempotence : la contrainte unique a tranché, on
     // renvoie la commande gagnante (ou 409 si corps différent).
     if (err.code === '23505' && idempotencyKey) {
@@ -1114,6 +1381,12 @@ export function validateCourierRequestDetails(body) {
     return { error: 'amount_invalid' };
   }
   fields.amount_cents = Number(amount);
+  const tipRaw = body?.tip_cents ?? 0;
+  if (typeof tipRaw === 'boolean' || !Number.isInteger(Number(tipRaw)) ||
+      Number(tipRaw) < 0 || Number(tipRaw) > 100000) {
+    return { error: 'tip_invalid' };
+  }
+  fields.tip_cents = Number(tipRaw);
   const payment = validatePaymentMethod(body);
   if (payment.error) return { error: payment.error };
   fields.payment_method = payment.payment_method;
@@ -1147,33 +1420,49 @@ export function validateCourierRequestDetails(body) {
   return { fields };
 }
 
-/// Estimation des frais de livraison d'une demande (grille
-/// provisoire par distance si les deux positions sont connues,
-/// sinon grille par code postal de livraison). Renvoie
-/// { deliverable, distance_km, delivery_fee_cents }.
-export function estimateCourierRequestFee(fields) {
-  if (
-    fields.pickup_latitude != null &&
-    fields.pickup_longitude != null &&
-    fields.delivery_latitude != null &&
-    fields.delivery_longitude != null
-  ) {
-    const distanceKm = haversineKm(
-      fields.pickup_latitude,
-      fields.pickup_longitude,
-      fields.delivery_latitude,
-      fields.delivery_longitude,
-    );
-    return quoteDistanceFee(distanceKm);
+/// Estimation d'une demande manuelle (finance v1.0) : distance
+/// estimée pickup → delivery (coordonnées exigées, aucun prix
+/// inventé sans elles), livraison 2,99 $/2 km + 1 $/km,
+/// complément Soukly et garanti livreur. Pas de commission :
+/// ce n'est pas une vente marketplace.
+export function estimateCourierRequestFee(fields, params = null) {
+  const pricingParams = params || {
+    base_delivery_cents: 299, included_distance_meters: 2000,
+    additional_km_cents: 100, courier_tip_floor_cents: 200,
+    road_factor_milli: 1300,
+  };
+  if (fields.pickup_latitude == null || fields.pickup_longitude == null ||
+      fields.delivery_latitude == null || fields.delivery_longitude == null) {
+    return {
+      deliverable: false, error: 'distance_unavailable',
+      distance_km: null, distance_meters: null,
+      delivery_fee_cents: null, complement_cents: null,
+      courier_guaranteed_cents: null,
+    };
   }
-  const fees = quoteFees({
-    postal_code: fields.delivery_postal_code,
-    mode: 'livraison',
+  const distanceMeters = estimateDistanceMeters(
+    { lat: fields.pickup_latitude, lng: fields.pickup_longitude },
+    { lat: fields.delivery_latitude, lng: fields.delivery_longitude },
+    pricingParams,
+  );
+  const tip = Math.max(0, Math.floor(Number(fields.tip_cents) || 0));
+  const finance = computePricing({
+    subtotalProductsCents: Math.max(1, fields.amount_cents || 1),
+    distanceMeters, tipCents: tip, mode: 'livraison',
+    params: { ...pricingParams, merchant_commission_bps: 0,
+      service_fee_bps: 0, service_fee_min_cents: 0,
+      service_fee_max_cents: 0 },
+    commissionBpsOverride: 0,
   });
   return {
-    deliverable: fees.delivery_fee_cents != null,
-    distance_km: null,
-    delivery_fee_cents: fees.delivery_fee_cents,
+    deliverable: true,
+    distance_km: Math.round(distanceMeters / 10) / 100,
+    distance_meters: distanceMeters,
+    distance_is_estimate: true,
+    delivery_fee_cents: finance.delivery_fee_cents,
+    tip_cents: tip,
+    complement_cents: finance.complement_cents,
+    courier_guaranteed_cents: finance.courier_guaranteed_cents,
   };
 }
 
@@ -1195,7 +1484,10 @@ ordersRouter.post(
       ...req.body,
     });
     if (error) return res.status(400).json({ ok: false, error });
-    return res.json({ ok: true, ...estimateCourierRequestFee(fields) });
+    const pricing = await getActivePricing();
+    return res.json({
+      ok: true, ...estimateCourierRequestFee(fields, pricing.params),
+    });
   },
 );
 
@@ -1242,11 +1534,12 @@ ordersRouter.post(
         return res.status(200).json({ ok: true, order: full, idempotent_replay: true });
       }
     }
-    const estimate = estimateCourierRequestFee(fields);
+    const pricing = await getActivePricing();
+    const estimate = estimateCourierRequestFee(fields, pricing.params);
     if (!estimate.deliverable) {
       return res.status(422).json({
         ok: false,
-        error: 'delivery_unavailable',
+        error: estimate.error || 'delivery_unavailable',
         distance_km: estimate.distance_km,
       });
     }
@@ -1282,12 +1575,18 @@ ordersRouter.post(
             delivery_distance_km, accepted_at, courier_requested_at,
             created_at, updated_at, tracking_token, order_source,
             tracking_expires_at, merchant_idempotency_key,
-            merchant_idempotency_hash)
+            merchant_idempotency_hash, pricing_version_id,
+            subtotal_products_cents, complement_cents,
+            courier_guaranteed_cents, merchant_net_cents,
+            platform_gross_cents, distance_meters, distance_source,
+            distance_is_estimate, finance_snapshot)
          VALUES ($24, $1, 'livraison', 'en_preparation', $2, $3, $4,
                  'Canada', $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                 $14, $15, $16, 0, 0, 0, 0, 0, $17, $17, 'distance',
+                 $14, $15, $16, 0, $29, 0, 0, 0, $17, $17, 'distance',
                  $18, $19, $20, $21, NULL, NULL, $22, $23, $23,
-                 $23, $23, $25, 'manual_delivery', $26, $27, $28)
+                 $23, $23, $25, 'manual_delivery', $26, $27, $28,
+                 $30, $17, $31, $32, $33, 0, $34,
+                 'haversine_road_factor_estimate', TRUE, $35::jsonb)
          RETURNING *`,
         req.merchant.id,
         fields.delivery_address,
@@ -1317,6 +1616,37 @@ ordersRouter.post(
         trackingExpiresAt,
         merchantIdempotencyKey,
         merchantPayloadHash,
+        estimate.tip_cents,
+        pricing.id,
+        estimate.complement_cents,
+        estimate.courier_guaranteed_cents,
+        fields.amount_cents - estimate.delivery_fee_cents,
+        estimate.distance_meters,
+        JSON.stringify({
+          currency: 'CAD', mode: 'livraison', order_source: 'manual_delivery',
+          subtotal_products_cents: fields.amount_cents,
+          commission_bps: null, commission_cents: null,
+          service_fee_cents: 0,
+          delivery_fee_cents: estimate.delivery_fee_cents,
+          tip_cents: estimate.tip_cents,
+          complement_cents: estimate.complement_cents,
+          courier_guaranteed_cents: estimate.courier_guaranteed_cents,
+          merchant_net_cents:
+            fields.amount_cents - estimate.delivery_fee_cents,
+          platform_gross_cents: 0,
+          platform_contribution_cents: -estimate.complement_cents,
+          customer_pre_tax_cents: fields.amount_cents,
+          distance_meters: estimate.distance_meters,
+          distance_source: 'haversine_road_factor_estimate',
+          distance_is_estimate: true,
+          pricing_version: pricing.version,
+          pricing_version_id: pricing.id,
+          merchant_id: req.merchant.id,
+          payment_method: fields.payment_method,
+          tps_cents: 0, tvq_cents: 0, deposit_cents: 0,
+          total_cents: fields.amount_cents,
+          params: pricing.params,
+        }),
       );
       const order = result.rows[0];
       await db.run(
@@ -1328,6 +1658,31 @@ ordersRouter.post(
         fields.package_details.slice(0, 200),
         fields.amount_cents,
       );
+      await writeLedgerGroup(db, {
+        eventGroup: `order:${order.id}:created`,
+        orderId: order.id,
+        entries: [
+          { event_key: `order:${order.id}:created:customer`,
+            entry_type: 'customer_charge', beneficiary_type: 'customer',
+            beneficiary_id: null, amount_cents: -fields.amount_cents },
+          { event_key: `order:${order.id}:created:merchant`,
+            entry_type: 'merchant_net_due', beneficiary_type: 'merchant',
+            beneficiary_id: req.merchant.id,
+            amount_cents: fields.amount_cents - estimate.delivery_fee_cents },
+          { event_key: `order:${order.id}:created:courier`,
+            entry_type: 'courier_guarantee_due', beneficiary_type: 'courier',
+            beneficiary_id: null,
+            amount_cents: estimate.courier_guaranteed_cents,
+            metadata: { delivery_fee_cents: estimate.delivery_fee_cents,
+              tip_cents: estimate.tip_cents,
+              complement_cents: estimate.complement_cents } },
+          { event_key: `order:${order.id}:created:platform`,
+            entry_type: 'platform_contribution',
+            beneficiary_type: 'platform', beneficiary_id: null,
+            amount_cents: -estimate.complement_cents },
+        ],
+        metadata: { order_source: 'manual_delivery' },
+      });
       return order;
     });
     const full = await loadOrderWithItems(created.id, {
@@ -1487,17 +1842,39 @@ ordersRouter.post(
         return res.status(400).json({ ok: false, error: validated.error });
       }
       details = validated.fields;
-      estimate = estimateCourierRequestFee(details);
+      const pricing = await getActivePricing();
+      estimate = estimateCourierRequestFee(details, pricing.params);
       if (!estimate.deliverable) {
         return res.status(422).json({
           ok: false,
-          error: 'delivery_unavailable',
+          error: estimate.error || 'delivery_unavailable',
           distance_km: estimate.distance_km,
         });
       }
     }
     const now = new Date().toISOString();
-    const result = details
+    // Commande marketplace avec snapshot financier : les détails
+    // de ramassage/livraison peuvent être précisés, jamais les
+    // montants figés (total, frais, snapshot immuables).
+    const result = details && order.finance_snapshot
+      ? await run(
+          `UPDATE orders
+           SET courier_requested_at = $1, updated_at = $1,
+               pickup_address = $4, pickup_city = $5,
+               pickup_postal_code = $6, pickup_latitude = $7,
+               pickup_longitude = $8, package_details = $9,
+               note = $10
+           WHERE id = $2 AND merchant_id = $3
+             AND courier_id IS NULL AND courier_requested_at IS NULL
+             AND status IN ('en_preparation', 'prete')
+           RETURNING *`,
+          now, id, req.merchant.id,
+          details.pickup_address, details.pickup_city,
+          details.pickup_postal_code || null,
+          details.pickup_latitude, details.pickup_longitude,
+          details.package_details, details.notes || null,
+        )
+      : details
       ? await run(
           `UPDATE orders
            SET courier_requested_at = $1, updated_at = $1,
@@ -1695,11 +2072,27 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
     if (courier.status && courier.status !== 'approuve') {
       return res.status(409).json({ ok: false, error: 'courier_not_approved' });
     }
+    if (order.courier_id !== courierId) {
+      const active = await get(
+        `SELECT COUNT(*)::int AS n FROM orders
+          WHERE courier_id = $1 AND mode = 'livraison'
+            AND status IN ('en_preparation', 'prete', 'en_livraison')`,
+        courierId,
+      );
+      if (active.n >= 4) {
+        return res.status(409).json({ ok: false, error: 'batching_max_orders' });
+      }
+    }
   }
-  await run(
-    'UPDATE orders SET courier_id = $1, updated_at = $2 WHERE id = $3',
-    courierId, new Date().toISOString(), id,
-  );
+  await transaction(async (db) => {
+    await db.run(
+      'UPDATE orders SET courier_id = $1, updated_at = $2 WHERE id = $3',
+      courierId, new Date().toISOString(), id,
+    );
+    if (courierId != null) {
+      await recordCourierAssignment(db, order, courierId);
+    }
+  });
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
   // Commande assignée : le livreur reçoit une notification push.
   if (courierId != null) {

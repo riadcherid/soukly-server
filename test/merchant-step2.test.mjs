@@ -378,7 +378,7 @@ test('détails demande de livreur : validation et estimation', async () => {
       .error,
     'payment_method_invalid',
   );
-  // Sans coordonnées : grille par code postal.
+  // Sans coordonnées : aucun prix inventé (finance v1.0).
   const noCoords = validateCourierRequestDetails({
     ...body,
     pickup_latitude: null,
@@ -386,7 +386,15 @@ test('détails demande de livreur : validation et estimation', async () => {
     delivery_latitude: null,
     delivery_longitude: null,
   }).fields;
-  assert.equal(estimateCourierRequestFee(noCoords).delivery_fee_cents, 299);
+  const noCoordsEstimate = estimateCourierRequestFee(noCoords);
+  assert.equal(noCoordsEstimate.deliverable, false);
+  assert.equal(noCoordsEstimate.error, 'distance_unavailable');
+  assert.equal(noCoordsEstimate.delivery_fee_cents, null);
+  // Complément Soukly : garanti livreur >= livraison + 2 $ sans tip.
+  assert.equal(
+    estimate.courier_guaranteed_cents,
+    estimate.delivery_fee_cents + 200,
+  );
 });
 
 // --- Suivi client par téléphone / lien sécurisé (v29) ---
