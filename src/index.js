@@ -9,7 +9,7 @@ import { authRouter } from './auth.js';
 import { ordersRouter } from './orders.js';
 import { adminRouter } from './admin.js';
 import { courierRouter } from './courier.js';
-import { notificationsRouter } from './notifications.js';
+import { fcmStatus, notificationsRouter } from './notifications.js';
 import { googleRouter } from './google.js';
 import { imagesRouter, uploadRouter } from './photos.js';
 import { quoteFees } from './fees.js';
@@ -122,4 +122,12 @@ app.use((err, req, res, next) => {
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, () => {
   console.log(`Soukly API en écoute sur http://localhost:${PORT}`);
+  // État FCM visible dès le démarrage dans les journaux Render :
+  // sans FIREBASE_SERVICE_ACCOUNT_JSON, aucune notification ne part.
+  const fcm = fcmStatus();
+  console.log(
+    fcm.configured
+      ? `[fcm] notifications activées (projet ${fcm.project_id})`
+      : `[fcm] notifications DÉSACTIVÉES (${fcm.reason}) — vérifier FIREBASE_SERVICE_ACCOUNT_JSON sur Render`,
+  );
 });

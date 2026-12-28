@@ -134,6 +134,18 @@ function loadServiceAccount() {
   }
 }
 
+/// État de la configuration FCM, sans aucun secret : permet à
+/// l'admin (et aux journaux) de voir si les notifications peuvent
+/// partir, au lieu d'échouer en silence (diagnostic 2026-12-27 :
+/// message livreur et « livreur en route » jamais reçus).
+export function fcmStatus() {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
+  if (!raw) return { configured: false, reason: 'fcm_not_configured' };
+  const sa = loadServiceAccount();
+  if (!sa) return { configured: false, reason: 'fcm_config_invalid' };
+  return { configured: true, project_id: sa.project_id };
+}
+
 function base64url(input) {
   return Buffer.from(input).toString('base64url');
 }
@@ -265,6 +277,24 @@ async function sendToTokens(tokenRows, { title, body, data }) {
   const sent = results.filter(
     (r) => r.status === 'fulfilled' && r.value.sent,
   ).length;
+  // Diagnostic 2026-12-27 : un échec d'envoi doit laisser une trace
+  // claire dans les journaux Render (avant, « fcm_not_configured »
+  // disparaissait sans bruit et on ne savait pas pourquoi rien
+  // n'arrivait). Jamais le jeton ni le contenu du message.
+  if (sent < tokenRows.length) {
+    const reasons = results
+      .map((r) =>
+        r.status === 'fulfilled'
+          ? r.value.sent
+            ? null
+            : r.value.reason || 'inconnu'
+          : 'exception',
+      )
+      .filter(Boolean);
+    console.warn(
+      `[fcm] envoi partiel/échoué : ${sent}/${tokenRows.length} envoyé(s), raisons : ${[...new Set(reasons)].join(', ')}`,
+    );
+  }
   // Audit : jeton désinstallé/périmé (404 FCM) — le retirer pour
   // ne pas réessayer à chaque notification.
   await Promise.allSettled(
@@ -793,6 +823,8 @@ notificationsRouter.get(
   requireAdmin,
   async (req, res) => {
     const tokens = await listDeviceTokens();
-    return res.json({ ok: true, tokens });
+    // fcm : le serveur peut-il envoyer ? (configured + project_id,
+    // jamais la clé) — à comparer au projet de google-services.json.
+    return res.json({ ok: true, fcm: fcmStatus(), tokens });
   },
 );

@@ -15,6 +15,7 @@ import {
   dropoffAdminBody,
   dropoffClientBody,
   fcmAccessToken,
+  fcmStatus,
   isValidNotificationSound,
   messageNotificationBody,
   messageNotificationTitle,
@@ -453,4 +454,31 @@ test('messageNotificationBody : message court intact, long tronqué à 120', () 
   const body = messageNotificationBody(long);
   assert.equal(body.length, 120);
   assert.ok(body.endsWith('…'));
+});
+
+// Diagnostic 2026-12-27 : l'état FCM doit être visible (admin +
+// journaux), sans jamais exposer la clé du compte de service.
+test('fcmStatus : non configuré, invalide, puis configuré', () => {
+  delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  resetFcmStateForTests();
+  assert.deepEqual(fcmStatus(), {
+    configured: false,
+    reason: 'fcm_not_configured',
+  });
+
+  process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '{pas du json';
+  resetFcmStateForTests();
+  assert.deepEqual(fcmStatus(), {
+    configured: false,
+    reason: 'fcm_config_invalid',
+  });
+
+  setFakeConfig();
+  resetFcmStateForTests();
+  assert.deepEqual(fcmStatus(), {
+    configured: true,
+    project_id: 'soukly-test',
+  });
+  delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  resetFcmStateForTests();
 });
