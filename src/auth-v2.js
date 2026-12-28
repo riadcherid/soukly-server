@@ -61,7 +61,8 @@ import {
 import { isSmsConfigured, sendSms } from './sms.js';
 import { publicCustomer, requireAuth, signToken } from './auth.js';
 import {
-  MERCHANT_TYPES,
+  merchantTypesOf,
+  normalizeMerchantTypes,
   adminMerchant,
   merchantProfileStatus,
   signMerchantToken,
@@ -69,6 +70,7 @@ import {
 import { publicCourier, signCourierToken } from './courier.js';
 import { adminEnvConfigured, getSetting, requireAdmin } from './admin.js';
 import { notifyAccountDecision } from './notifications.js';
+import { validateFullAddress } from './address.js';
 
 
 export const PASSWORD_MIN_LENGTH = 12;
@@ -226,17 +228,28 @@ export function validateV2Registration(body) {
 
   if (role === 'merchant') {
     const m = body?.merchant || {};
+    // Types cochés (plusieurs possibles, café inclus) ; l'ancien
+    // champ `type` unique reste accepté.
+    const { types, error: typesError } = normalizeMerchantTypes(m);
+    // Adresse complète : rue, ville, code postal, pays (Canada
+    // par défaut), position GPS facultative.
+    const { address: fullAddress, error: addressError } =
+      validateFullAddress(m);
     const merchant = {
       name: cleanText(m.name, 200),
-      type: String(m.type || '').trim(),
-      address: cleanText(m.address, 300),
-      city: cleanText(m.city, 120),
+      type: types?.[0] || '',
+      types: types || [],
+      address: fullAddress?.address || '',
+      city: fullAddress?.city || '',
+      postal_code: fullAddress?.postal_code || null,
+      country: fullAddress?.country || 'Canada',
+      latitude: fullAddress?.latitude ?? null,
+      longitude: fullAddress?.longitude ?? null,
       description: cleanText(m.description, 500) ?? '',
     };
     if (!merchant.name) return { error: 'name_required' };
-    if (!MERCHANT_TYPES.includes(merchant.type)) return { error: 'type_invalid' };
-    if (!merchant.address) return { error: 'address_required' };
-    if (!merchant.city) return { error: 'city_required' };
+    if (typesError) return { error: typesError };
+    if (addressError) return { error: addressError };
     if (String(m.description || '').trim().length > 500) {
       return { error: 'description_too_long' };
     }
@@ -249,14 +262,21 @@ export function validateV2Registration(body) {
     const age = ageFromDateOfBirth(date_of_birth);
     if (age == null) return { error: 'date_of_birth_invalid' };
     if (age < 18) return { error: 'courier_too_young' };
+    const { address: fullAddress, error: addressError } =
+      validateFullAddress(c);
     const courier = {
       date_of_birth,
-      address: cleanText(c.address, 300),
+      address: fullAddress?.address || '',
+      city: fullAddress?.city || '',
+      postal_code: fullAddress?.postal_code || null,
+      country: fullAddress?.country || 'Canada',
+      latitude: fullAddress?.latitude ?? null,
+      longitude: fullAddress?.longitude ?? null,
       vehicle_type: cleanText(c.vehicle_type, 60),
       license_number: cleanText(c.license_number, 60) || null,
       insurance_number: cleanText(c.insurance_number, 60) || null,
     };
-    if (!courier.address) return { error: 'address_required' };
+    if (addressError) return { error: addressError };
     if (!courier.vehicle_type) return { error: 'vehicle_type_required' };
     fields.courier = courier;
   }
@@ -771,16 +791,23 @@ authV2Router.post('/auth/v2/register', rateLimit({ max: 20 }), async (req, res) 
     } else if (fields.role === 'merchant') {
       const result = await run(
         `INSERT INTO merchants
-           (name, type, description, address, city, phone, email,
-            password_hash, responsible_name, language,
+           (name, type, types, description, address, city,
+            postal_code, country, latitude, longitude, phone,
+            email, password_hash, responsible_name, language,
             terms_accepted_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $11)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                 $12, $13, $14, $15, $16, $16, $16)
          RETURNING *`,
         fields.merchant.name,
         fields.merchant.type,
+        fields.merchant.types,
         fields.merchant.description,
         fields.merchant.address,
         fields.merchant.city,
+        fields.merchant.postal_code,
+        fields.merchant.country,
+        fields.merchant.latitude,
+        fields.merchant.longitude,
         fields.phone,
         fields.email,
         passwordHash,
@@ -793,11 +820,12 @@ authV2Router.post('/auth/v2/register', rateLimit({ max: 20 }), async (req, res) 
       const result = await run(
         `INSERT INTO couriers
            (name, first_name, last_name, email, phone, password_hash,
-            date_of_birth, address, vehicle_type, license_number,
+            date_of_birth, address, city, postal_code, country,
+            latitude, longitude, vehicle_type, license_number,
             insurance_number, status, language, terms_accepted_at,
             created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                 'en_attente', $12, $13, $13)
+                 $12, $13, $14, $15, $16, 'en_attente', $17, $18, $18)
          RETURNING *`,
         fields.name,
         fields.first_name,
@@ -807,6 +835,11 @@ authV2Router.post('/auth/v2/register', rateLimit({ max: 20 }), async (req, res) 
         passwordHash,
         fields.courier.date_of_birth,
         fields.courier.address,
+        fields.courier.city,
+        fields.courier.postal_code,
+        fields.courier.country,
+        fields.courier.latitude,
+        fields.courier.longitude,
         fields.courier.vehicle_type,
         fields.courier.license_number,
         fields.courier.insurance_number,
@@ -1470,7 +1503,8 @@ function adminAccountSummary(role, row) {
     const { profile_complete, missing_fields } = merchantProfileStatus(row);
     return {
       ...base,
-      type: row.type,
+      type: merchantTypesOf(row)[0],
+      types: merchantTypesOf(row),
       city: row.city,
       halal_verified: row.halal_verified === true,
       commission_pct: Number(row.commission_pct),

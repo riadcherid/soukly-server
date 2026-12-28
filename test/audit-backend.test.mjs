@@ -181,6 +181,7 @@ test('inscription commerce : longueurs et téléphone bornés', () => {
     type: 'marche',
     address: '1 rue Test',
     city: 'Laval',
+    postal_code: 'H7N 1A1',
     phone: '5145550100',
     email: 'test@exemple.ca',
     password: 'mot-de-passe-long',

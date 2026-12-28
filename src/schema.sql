@@ -392,7 +392,7 @@ CREATE INDEX IF NOT EXISTS idx_order_messages_order
 CREATE TABLE IF NOT EXISTS merchants (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('marche', 'fast_food', 'boucherie', 'patisserie')),
+  type TEXT NOT NULL CHECK (type IN ('marche', 'fast_food', 'boucherie', 'patisserie', 'cafe')),
   description TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL,
   city TEXT NOT NULL,
@@ -673,3 +673,67 @@ BEGIN
       CHECK (owner_type IN ('client', 'courier', 'admin', 'merchant'));
   END IF;
 END $$;
+
+-- Types multiples du commerce (Riad, 2026-12-28) : un marché peut
+-- aussi contenir pâtisserie, boucherie, fast-food et café — cases
+-- à cocher à l'inscription, au moins un type. `types` = liste
+-- complète ; `type` reste le type principal (premier de la liste)
+-- pour les anciens clients API. Idempotent, rejoué à chaque
+-- démarrage, compatible production 0.8.2 : colonne ajoutée,
+-- anciennes lignes remplies depuis leur type unique, contrainte
+-- du type principal élargie au café.
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS types TEXT[];
+UPDATE merchants
+   SET types = ARRAY[type]
+ WHERE types IS NULL OR cardinality(types) = 0;
+ALTER TABLE merchants ALTER COLUMN types SET DEFAULT ARRAY['marche'];
+ALTER TABLE merchants ALTER COLUMN types SET NOT NULL;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'merchants_type_check'
+  ) THEN
+    ALTER TABLE merchants DROP CONSTRAINT merchants_type_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'merchants_type_check_v2'
+  ) THEN
+    ALTER TABLE merchants
+      ADD CONSTRAINT merchants_type_check_v2
+      CHECK (type IN ('marche', 'fast_food', 'boucherie',
+                      'patisserie', 'cafe'));
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'merchants_types_check'
+  ) THEN
+    ALTER TABLE merchants
+      ADD CONSTRAINT merchants_types_check
+      CHECK (cardinality(types) >= 1
+             AND types <@ ARRAY['marche', 'fast_food', 'boucherie',
+                                'patisserie', 'cafe']::TEXT[]);
+  END IF;
+END $$;
+
+-- Adresse complète partout (Riad, 2026-12-28) : code postal et
+-- pays (Canada par défaut) en plus de la rue et de la ville, avec
+-- coordonnées GPS choisies sur la carte quand elles sont connues.
+-- Idempotent, compatible production 0.8.2 ; les anciennes lignes
+-- gardent postal_code NULL (à compléter dans le profil) et le pays
+-- Canada par défaut.
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS postal_code TEXT;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS country TEXT
+  NOT NULL DEFAULT 'Canada';
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS city TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS postal_code TEXT;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS country TEXT
+  NOT NULL DEFAULT 'Canada';
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS city TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS country TEXT
+  NOT NULL DEFAULT 'Canada';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS city TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS country TEXT
+  NOT NULL DEFAULT 'Canada';

@@ -39,6 +39,12 @@ import { notifyAccountDecision } from './notifications.js';
 import { isValidEmail, normalizeEmail } from './email.js';
 import { haversineKm, quoteDistanceFee } from './fees.js';
 import {
+  normalizeCanadianPostalCode,
+  normalizeCoordinates,
+  normalizeCountry,
+  validateFullAddress,
+} from './address.js';
+import {
   photoUpload,
   photoUploadError,
   photoUrl,
@@ -55,7 +61,53 @@ const JWT_EXPIRES_IN = '30d';
 // 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
 export const PASSWORD_MIN_LENGTH = 12;
 
-export const MERCHANT_TYPES = ['marche', 'fast_food', 'boucherie', 'patisserie'];
+// Types de commerce (Riad, 2026-12-28) : un commerce peut cocher
+// PLUSIEURS types (ex. un marché qui contient aussi une
+// pâtisserie, une boucherie et un fast-food), plus le type
+// « Café ». `types` (tableau) est la liste complète ; `type`
+// reste le type principal (premier de la liste) pour les anciens
+// clients API et les anciens commerces.
+export const MERCHANT_TYPES = [
+  'marche',
+  'fast_food',
+  'boucherie',
+  'patisserie',
+  'cafe',
+];
+
+/// Normalise les types demandés : accepte `types` (tableau, nouveau
+/// format cases à cocher) et/ou `type` (ancien format choix
+/// unique). Union des deux, doublons retirés, ordre canonique
+/// MERCHANT_TYPES. Renvoie { types } ou { error } : aucun type =
+/// 'types_required', type inconnu / format invalide =
+/// 'type_invalid'.
+export function normalizeMerchantTypes(body) {
+  const raw = [];
+  if (body?.types !== undefined) {
+    if (!Array.isArray(body.types)) return { error: 'type_invalid' };
+    raw.push(...body.types);
+  }
+  if (body?.type !== undefined && String(body.type || '').trim() !== '') {
+    raw.push(body.type);
+  }
+  const cleaned = raw.map((t) => String(t || '').trim()).filter(Boolean);
+  if (cleaned.length === 0) return { error: 'types_required' };
+  if (cleaned.some((t) => !MERCHANT_TYPES.includes(t))) {
+    return { error: 'type_invalid' };
+  }
+  return { types: MERCHANT_TYPES.filter((t) => cleaned.includes(t)) };
+}
+
+/// Types effectifs d'une ligne commerce : la colonne `types` si
+/// elle est remplie, sinon repli sur l'ancien type unique (lignes
+/// d'avant la migration, réponses de test).
+export function merchantTypesOf(row) {
+  const list = Array.isArray(row?.types)
+    ? row.types.filter((t) => MERCHANT_TYPES.includes(t))
+    : [];
+  if (list.length > 0) return MERCHANT_TYPES.filter((t) => list.includes(t));
+  return MERCHANT_TYPES.includes(row?.type) ? [row.type] : ['marche'];
+}
 export const MERCHANT_STATUSES = ['en_attente', 'approuve', 'refuse'];
 
 // --- Profil complet (légal + TPS/TVQ + banque) ---
@@ -224,6 +276,37 @@ export function validateMerchantProfileUpdate(body, secret) {
     text('bank_account_holder', 120, 'bank_account_holder_too_long');
   if (error) return { error };
 
+  // Adresse complète du commerce (rue, ville, code postal, pays,
+  // position GPS choisie sur la carte) : modifiable dans le profil.
+  if (body?.address !== undefined) {
+    const address = String(body.address || '').trim();
+    if (!address) return { error: 'address_required' };
+    if (address.length > 300) return { error: 'address_too_long' };
+    updates.address = address;
+  }
+  if (body?.city !== undefined) {
+    const city = String(body.city || '').trim();
+    if (!city) return { error: 'city_required' };
+    if (city.length > 120) return { error: 'city_too_long' };
+    updates.city = city;
+  }
+  if (body?.postal_code !== undefined) {
+    const postal = normalizeCanadianPostalCode(body.postal_code);
+    if (!postal) return { error: 'postal_invalid' };
+    updates.postal_code = postal;
+  }
+  if (body?.country !== undefined) {
+    const country = normalizeCountry(body.country);
+    if (!country) return { error: 'country_invalid' };
+    updates.country = country;
+  }
+  if (body?.latitude !== undefined || body?.longitude !== undefined) {
+    const coords = normalizeCoordinates(body);
+    if (coords.error) return { error: coords.error };
+    updates.latitude = coords.latitude;
+    updates.longitude = coords.longitude;
+  }
+
   if (body?.neq !== undefined) {
     const neq = digitsOnly(body.neq);
     if (neq && neq.length !== 10) return { error: 'neq_invalid' };
@@ -285,10 +368,15 @@ export function publicMerchant(row) {
   return {
     id: row.id,
     name: row.name,
-    type: row.type,
+    // Type principal (rétrocompatible) + liste complète des types
+    // cochés (marché + pâtisserie + café…).
+    type: merchantTypesOf(row)[0],
+    types: merchantTypesOf(row),
     description: row.description || '',
     address: row.address,
     city: row.city,
+    postal_code: row.postal_code || null,
+    country: row.country || 'Canada',
     phone: row.phone,
     halal_verified: row.halal_verified === true,
     // Étape 2 : ouvert/fermé (défaut ouvert) + temps de
@@ -349,12 +437,20 @@ function normalizePhone(phone) {
 /// Validation pure des champs d'inscription d'un commerce.
 /// Renvoie { error } ou { fields } (champs normalisés).
 export function validateMerchantRegistration(body) {
+  const { types, error: typesError } = normalizeMerchantTypes(body);
+  // Adresse complète obligatoire : rue, ville, code postal
+  // canadien, pays (Canada par défaut), GPS facultatif.
+  const { address: fullAddress, error: addressError } =
+    validateFullAddress(body);
   const fields = {
     name: String(body?.name || '').trim(),
-    type: String(body?.type || '').trim(),
+    type: types?.[0] || '',
+    types: types || [],
     description: String(body?.description || '').trim(),
-    address: String(body?.address || '').trim(),
-    city: String(body?.city || '').trim(),
+    address: fullAddress?.address || '',
+    city: fullAddress?.city || '',
+    postal_code: fullAddress?.postal_code || null,
+    country: fullAddress?.country || 'Canada',
     phone: normalizePhone(body?.phone),
     email: normalizeEmail(body?.email),
     password: String(body?.password || ''),
@@ -363,20 +459,13 @@ export function validateMerchantRegistration(body) {
       body?.delivery_radius_km == null || body?.delivery_radius_km === ''
         ? null
         : Number(body.delivery_radius_km),
-    latitude:
-      body?.latitude == null || body?.latitude === '' ? null : Number(body.latitude),
-    longitude:
-      body?.longitude == null || body?.longitude === ''
-        ? null
-        : Number(body.longitude),
+    latitude: fullAddress?.latitude ?? null,
+    longitude: fullAddress?.longitude ?? null,
   };
   if (!fields.name) return { error: 'name_required' };
   if (fields.name.length > 200) return { error: 'name_too_long' };
-  if (!MERCHANT_TYPES.includes(fields.type)) return { error: 'type_invalid' };
-  if (!fields.address) return { error: 'address_required' };
-  if (fields.address.length > 300) return { error: 'address_too_long' };
-  if (!fields.city) return { error: 'city_required' };
-  if (fields.city.length > 120) return { error: 'city_too_long' };
+  if (typesError) return { error: typesError };
+  if (addressError) return { error: addressError };
   if (fields.opening_hours && fields.opening_hours.length > 200) {
     return { error: 'opening_hours_too_long' };
   }
@@ -388,18 +477,6 @@ export function validateMerchantRegistration(body) {
     return { error: 'password_too_short' };
   }
   if (fields.description.length > 500) return { error: 'description_too_long' };
-  if (
-    (fields.latitude == null) !== (fields.longitude == null) ||
-    (fields.latitude != null &&
-      (!Number.isFinite(fields.latitude) ||
-        fields.latitude < -90 ||
-        fields.latitude > 90 ||
-        !Number.isFinite(fields.longitude) ||
-        fields.longitude < -180 ||
-        fields.longitude > 180))
-  ) {
-    return { error: 'position_invalid' };
-  }
   if (
     fields.delivery_radius_km != null &&
     (!Number.isFinite(fields.delivery_radius_km) ||
@@ -433,6 +510,12 @@ export function validateMerchantAdminUpdate(body) {
       return { error: 'commission_invalid' };
     }
     updates.commission_pct = Math.round(pct * 100) / 100;
+  }
+  if (body?.types !== undefined || body?.type !== undefined) {
+    const { types, error } = normalizeMerchantTypes(body);
+    if (error) return { error };
+    updates.types = types;
+    updates.type = types[0];
   }
   if (Object.keys(updates).length === 0) return { error: 'nothing_to_update' };
   return { updates };
@@ -607,6 +690,14 @@ export function validateMerchantSettingsUpdate(body) {
     if (description.length > 500) return { error: 'description_too_long' };
     updates.description = description;
   }
+  // Types cochés du commerce (marché, fast-food, boucherie,
+  // pâtisserie, café — plusieurs possibles, au moins un).
+  if (body?.types !== undefined || body?.type !== undefined) {
+    const { types, error } = normalizeMerchantTypes(body);
+    if (error) return { error };
+    updates.types = types;
+    updates.type = types[0];
+  }
   if (Object.keys(updates).length === 0) return { error: 'nothing_to_update' };
   return { updates };
 }
@@ -678,16 +769,21 @@ merchantsRouter.post('/merchants/register', rateLimit({ max: 20 }), async (req, 
   try {
     result = await run(
       `INSERT INTO merchants
-       (name, type, description, address, city, phone, email,
-        password_hash, opening_hours, delivery_radius_km,
-        latitude, longitude, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)
+       (name, type, types, description, address, city, postal_code,
+        country, phone, email, password_hash, opening_hours,
+        delivery_radius_km, latitude, longitude, created_at,
+        updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+             $13, $14, $15, $16, $16)
      RETURNING *`,
     fields.name,
     fields.type,
+    fields.types,
     fields.description,
     fields.address,
     fields.city,
+    fields.postal_code,
+    fields.country,
     fields.phone,
     fields.email,
     bcrypt.hashSync(fields.password, 10),
@@ -997,7 +1093,8 @@ merchantsRouter.delete('/merchants/me/products/:id', requireMerchant, async (req
 // dont le profil est COMPLET (légal + TPS/TVQ + banque) : un
 // commerce approuvé mais incomplet n'est pas visible.
 // Filtres facultatifs : ?city=Laval (insensible à la casse),
-// ?type=marche|fast_food|boucherie|patisserie.
+// ?type=marche|fast_food|boucherie|patisserie|cafe — un commerce
+// multi-types ressort sous CHACUN de ses types cochés.
 merchantsRouter.get('/merchants', async (req, res) => {
   const city = String(req.query.city || '').trim();
   const type = String(req.query.type || '').trim();
@@ -1016,7 +1113,10 @@ merchantsRouter.get('/merchants', async (req, res) => {
   }
   if (type) {
     params.push(type);
-    clauses.push(`type = $${params.length}`);
+    clauses.push(
+      `($${params.length} = ANY(COALESCE(types, ARRAY[type]))` +
+        ` OR type = $${params.length})`,
+    );
   }
   const rows = await all(
     `SELECT * FROM merchants WHERE ${clauses.join(' AND ')}

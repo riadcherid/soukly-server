@@ -15,6 +15,7 @@ const validBody = {
   description: 'Produits maghrébins',
   address: '123 rue Test',
   city: 'Laval',
+  postal_code: 'h7n1a1',
   phone: '514-555-0100',
   email: 'Test@Exemple.ca',
   password: 'motdepasse123',
@@ -254,4 +255,107 @@ test('chiffrement : sans secret, refus plutôt que clair', () => {
     if (savedBank !== undefined) process.env.MERCHANT_BANK_ENCRYPTION_KEY = savedBank;
     if (savedJwt !== undefined) process.env.JWT_SECRET = savedJwt;
   }
+});
+
+// --- Types multiples + café (Riad, 2026-12-28) ---
+import {
+  MERCHANT_TYPES,
+  merchantTypesOf,
+  normalizeMerchantTypes,
+} from '../src/merchants.js';
+
+test('types multiples : café connu, union, doublons retirés', () => {
+  assert.ok(MERCHANT_TYPES.includes('cafe'));
+  assert.deepEqual(
+    normalizeMerchantTypes({
+      types: ['cafe', 'marche', 'patisserie', 'marche', 'boucherie'],
+    }).types,
+    ['marche', 'boucherie', 'patisserie', 'cafe'],
+  );
+  // Ancien format choix unique + nouveau format : union.
+  assert.deepEqual(
+    normalizeMerchantTypes({ type: 'fast_food', types: ['cafe'] }).types,
+    ['fast_food', 'cafe'],
+  );
+  assert.deepEqual(normalizeMerchantTypes({ type: 'cafe' }).types, ['cafe']);
+  assert.equal(normalizeMerchantTypes({}).error, 'types_required');
+  assert.equal(normalizeMerchantTypes({ types: [] }).error, 'types_required');
+  assert.equal(
+    normalizeMerchantTypes({ types: ['marche', 'autre'] }).error,
+    'type_invalid',
+  );
+  assert.equal(
+    normalizeMerchantTypes({ types: 'marche' }).error,
+    'type_invalid',
+  );
+});
+
+test('inscription multi-types : type principal = premier coché', () => {
+  const { error, fields } = validateMerchantRegistration({
+    ...validBody,
+    type: undefined,
+    types: ['marche', 'fast_food', 'boucherie', 'patisserie', 'cafe'],
+  });
+  assert.equal(error, undefined);
+  assert.equal(fields.type, 'marche');
+  assert.deepEqual(fields.types, [
+    'marche',
+    'fast_food',
+    'boucherie',
+    'patisserie',
+    'cafe',
+  ]);
+  assert.equal(
+    validateMerchantRegistration({ ...validBody, type: undefined, types: [] })
+      .error,
+    'types_required',
+  );
+});
+
+test('vues public/admin : types exposés, repli ancien type unique', () => {
+  const row = {
+    id: 2,
+    name: 'Marché Complet',
+    type: 'marche',
+    types: ['marche', 'boucherie', 'cafe'],
+    description: '',
+    address: '1 rue A',
+    city: 'Laval',
+    postal_code: 'H7N 1A1',
+    phone: '5145550100',
+    email: 'a@exemple.ca',
+    halal_verified: true,
+    status: 'approuve',
+    commission_pct: '12.00',
+    created_at: '2026-12-28T00:00:00.000Z',
+    updated_at: '2026-12-28T00:00:00.000Z',
+  };
+  assert.deepEqual(publicMerchant(row).types, ['marche', 'boucherie', 'cafe']);
+  assert.equal(publicMerchant(row).type, 'marche');
+  assert.deepEqual(adminMerchant(row).types, ['marche', 'boucherie', 'cafe']);
+  // Ancien commerce sans colonne types remplie.
+  assert.deepEqual(merchantTypesOf({ type: 'patisserie' }), ['patisserie']);
+  assert.deepEqual(publicMerchant({ ...row, types: null }).types, ['marche']);
+});
+
+test('admin et réglages commerce : modifier les types cochés', async () => {
+  const { validateMerchantSettingsUpdate } = await import(
+    '../src/merchants.js'
+  );
+  assert.deepEqual(
+    validateMerchantAdminUpdate({ types: ['cafe', 'patisserie'] }).updates,
+    { types: ['patisserie', 'cafe'], type: 'patisserie' },
+  );
+  assert.equal(
+    validateMerchantAdminUpdate({ types: [] }).error,
+    'types_required',
+  );
+  assert.deepEqual(
+    validateMerchantSettingsUpdate({ types: ['marche', 'cafe'] }).updates,
+    { types: ['marche', 'cafe'], type: 'marche' },
+  );
+  assert.equal(
+    validateMerchantSettingsUpdate({ types: ['autre'] }).error,
+    'type_invalid',
+  );
 });

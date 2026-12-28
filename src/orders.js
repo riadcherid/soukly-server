@@ -18,6 +18,7 @@ import {
   notifyOrderStatusChange,
 } from './notifications.js';
 import { isMerchantProfileComplete, requireMerchant } from './merchants.js';
+import { normalizeCountry } from './address.js';
 
 const ORDER_STATUSES = ['recue', 'en_preparation', 'prete', 'en_livraison', 'terminee', 'annulee'];
 const ITEM_STATUSES = ['a_collecter', 'collecte', 'manquant'];
@@ -61,6 +62,8 @@ export function orderPayloadHash(body) {
     payment_method: body?.payment_method ?? null,
     postal_code: body?.postal_code ?? null,
     address: body?.address ?? null,
+    city: body?.city ?? null,
+    country: body?.country ?? null,
     phone: body?.phone ?? null,
     note: body?.note ?? null,
     tip_cents: body?.tip_cents ?? null,
@@ -282,7 +285,9 @@ function publicOrder(
     mode: row.mode,
     status: row.status,
     address: row.address,
+    city: row.city ?? null,
     postal_code: row.postal_code,
+    country: row.country ?? 'Canada',
     phone: row.phone,
     note: row.note,
     delivery_fee_cents: row.delivery_fee_cents,
@@ -685,20 +690,25 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     const dailyNumber = daily?.next_number ?? 1;
     const result = await db.run(
       `INSERT INTO orders
-         (customer_id, mode, status, address, postal_code, phone, note,
+         (customer_id, mode, status, address, city, postal_code,
+          country, phone, note,
           delivery_fee_cents, service_fee_cents, tip_cents, tps_cents,
           tvq_cents, deposit_cents, estimated_total_cents, total_cents,
           delivery_zone, delivery_code, daily_number, handover_code,
           merchant_id, payment_method, commission_pct, commission_cents,
           delivery_distance_km, idempotency_key, idempotency_payload_hash,
           created_at, updated_at)
-       VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10, $11,
-               $12, $13, $13, $14, $15, $16, $17, $18, $19, $20, $21,
-               $22, $24, $25, $23, $23)
+       VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10,
+               $11, $12, $13, $14, $15, $15, $16, $17, $18, $19,
+               $20, $21, $22, $23, $24, $26, $27, $25, $25)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
+      mode === 'livraison'
+        ? String(body.city || '').trim().slice(0, 120) || null
+        : null,
       mode === 'livraison' ? postal_code : null,
+      normalizeCountry(body.country) || 'Canada',
       String(body.phone || req.customer.phone || '').trim() || null,
       String(body.note || '').trim() || null,
       fees.delivery_fee_cents, fees.service_fee_cents, tip,

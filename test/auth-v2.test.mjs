@@ -109,6 +109,7 @@ test('inscription commerce : sous-objet merchant validé', () => {
       type: 'marche',
       address: '123 rue Test',
       city: 'Laval',
+      postal_code: 'H7N 1A1',
       description: 'Produits maghrébins',
     },
   };
@@ -141,7 +142,9 @@ test('inscription livreur : naissance 18+, adresse, véhicule', () => {
     role: 'courier',
     courier: {
       date_of_birth: '1990-05-01',
-      address: '456 rue Test, Montréal',
+      address: '456 rue Test',
+      city: 'Montréal',
+      postal_code: 'H2X 1Y1',
       vehicle_type: 'auto',
       license_number: 'A1234-567890-01',
       insurance_number: 'POL-123',
@@ -184,6 +187,7 @@ test('ancien endpoint commerce : mot de passe 12+ aussi', () => {
     type: 'marche',
     address: '1 rue A',
     city: 'Laval',
+    postal_code: 'H7N 1A1',
     phone: '5145550100',
     email: 'a@exemple.ca',
     password: 'motdepasse1', // 11 caractères : refusé depuis la v22
@@ -448,4 +452,30 @@ test('livreur créé par admin : courriel optionnel normalisé', () => {
     'livreur@exemple.ca',
   );
   assert.equal(normalizeAdminCourierEmail('pas-un-courriel'), undefined);
+});
+
+test('inscription commerce v2 : types multiples + café', () => {
+  const body = {
+    ...clientBody,
+    role: 'merchant',
+    merchant: {
+      name: 'Marché Complet',
+      types: ['cafe', 'marche', 'boucherie', 'cafe'],
+      address: '123 rue Test',
+      city: 'Laval',
+      postal_code: 'H7N 1A1',
+      description: '',
+    },
+  };
+  const { error, fields } = validateV2Registration(body);
+  assert.equal(error, undefined);
+  assert.deepEqual(fields.merchant.types, ['marche', 'boucherie', 'cafe']);
+  assert.equal(fields.merchant.type, 'marche');
+  assert.equal(
+    validateV2Registration({
+      ...body,
+      merchant: { ...body.merchant, types: [] },
+    }).error,
+    'types_required',
+  );
 });

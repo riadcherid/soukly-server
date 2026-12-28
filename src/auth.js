@@ -12,6 +12,11 @@ import { rateLimit } from './rate-limit.js';
 import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import { isValidEmail, normalizeEmail, receiptEmailForCustomer } from './email.js';
 import {
+  normalizeCanadianPostalCode,
+  normalizeCoordinates,
+  normalizeCountry,
+} from './address.js';
+import {
   photoUrl,
   photoUpload,
   photoUploadError,
@@ -74,7 +79,11 @@ function publicCustomer(row) {
     photo_url: photoUrl(row.photo_key),
     bio: row.bio || null,
     address: row.address || null,
+    city: row.city || null,
     postal_code: row.postal_code || null,
+    country: row.country || 'Canada',
+    latitude: row.latitude == null ? null : Number(row.latitude),
+    longitude: row.longitude == null ? null : Number(row.longitude),
   };
 }
 
@@ -471,12 +480,41 @@ authRouter.patch('/auth/me', requireAuth, async (req, res) => {
   // Code postal par défaut (format canadien A1A 1A1, comme aux frais).
   // Une chaîne vide l'efface.
   if (req.body?.postal_code !== undefined) {
-    const postal = String(req.body.postal_code || '').trim().toUpperCase();
-    if (postal !== '' && !/^[A-Z]\d[A-Z]\d[A-Z]\d$/.test(postal.replace(/\s+/g, ''))) {
+    const rawPostal = String(req.body.postal_code || '').trim();
+    const postal = rawPostal ? normalizeCanadianPostalCode(rawPostal) : null;
+    if (rawPostal && !postal) {
       return res.status(400).json({ ok: false, error: 'postal_invalid' });
     }
-    updates.postal_code = postal || null;
-    addSet('postal_code', postal || null);
+    updates.postal_code = postal;
+    addSet('postal_code', postal);
+  }
+  // Ville, pays (Canada par défaut) et position GPS de l'adresse
+  // de livraison principale.
+  if (req.body?.city !== undefined) {
+    const city = String(req.body.city || '').trim();
+    if (city.length > 120) {
+      return res.status(400).json({ ok: false, error: 'city_too_long' });
+    }
+    updates.city = city || null;
+    addSet('city', city || null);
+  }
+  if (req.body?.country !== undefined) {
+    const country = normalizeCountry(req.body.country);
+    if (!country) {
+      return res.status(400).json({ ok: false, error: 'country_invalid' });
+    }
+    updates.country = country;
+    addSet('country', country);
+  }
+  if (req.body?.latitude !== undefined || req.body?.longitude !== undefined) {
+    const coords = normalizeCoordinates(req.body);
+    if (coords.error) {
+      return res.status(400).json({ ok: false, error: coords.error });
+    }
+    updates.latitude = coords.latitude;
+    addSet('latitude', coords.latitude);
+    updates.longitude = coords.longitude;
+    addSet('longitude', coords.longitude);
   }
 
   // Prénom / nom / langue (auth v22). Quand prénom ou nom change,
