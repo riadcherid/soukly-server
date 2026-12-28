@@ -145,6 +145,15 @@ test('B01 zone pilote : hors Grand Montréal refusé', () => {
     .delivery_fee_cents, 499);
   assert.equal(quoteFees({ postal_code: 'H7N 1A1', mode: 'livraison' })
     .delivery_fee_cents, 799);
+  // Longueuil (J4) retiré de la zone par Riad le 2026-12-28.
+  const longueuil = quoteFees({ postal_code: 'J4K 1A1', mode: 'livraison' });
+  assert.equal(longueuil.deliverable, false);
+  assert.equal(longueuil.delivery_fee_cents, null);
+  assert.equal(longueuil.delivery_zone, 'hors-zone');
+  assert.equal(validateDeliveryDetails(
+    { address: '123 rue Test', city: 'Longueuil', postal_code: 'J4K 1A1',
+      country: 'Canada', phone: '5145550100' }, 'livraison'),
+  'delivery_out_of_zone');
   const toronto = quoteFees({ postal_code: 'M5V 1J1', mode: 'livraison' });
   assert.equal(toronto.deliverable, false);
   assert.equal(toronto.delivery_fee_cents, null);

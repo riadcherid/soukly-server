@@ -982,3 +982,71 @@ CREATE TABLE IF NOT EXISTS uploaded_files (
 );
 CREATE INDEX IF NOT EXISTS idx_uploaded_files_owner
   ON uploaded_files (owner_type, owner_id, purpose);
+
+-- Smart Batching phase 1 (demande Riad 2026-12-28, serveur
+-- 0.8.11) : livraison multicommande. Désactivé par défaut
+-- (réglage settings 'smart_batching', enabled false) tant que
+-- l'interface livreur phase 2 n'est pas validée. Idempotent.
+-- Disponibilité déclarée du livreur + capacité véhicule en
+-- unités (NULL = capacité par type de véhicule, config admin).
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS batching_available
+  BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS capacity_units INTEGER;
+-- Position GPS vivante du livreur (une ligne par livreur,
+-- indépendante des commandes) : courier_positions historique
+-- reste par commande pour le suivi client existant.
+CREATE TABLE IF NOT EXISTS courier_live_positions (
+  courier_id INTEGER PRIMARY KEY REFERENCES couriers(id) ON DELETE CASCADE,
+  lat DOUBLE PRECISION NOT NULL,
+  lng DOUBLE PRECISION NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- Commande : ETA estimée actualisée, échéance maximale,
+-- ramassage réel, taille (unités de capacité), classe de
+-- température (conservation des aliments).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS estimated_delivery_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_deadline_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS picked_up_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS size_units INTEGER
+  NOT NULL DEFAULT 1;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS temperature_class TEXT
+  NOT NULL DEFAULT 'ambient';
+-- Offres d'attribution : une commande supplémentaire proposée à
+-- UN livreur, qui accepte ou refuse. Index unique partiel : une
+-- seule offre 'proposed' par commande à la fois (anti-double-
+-- attribution concurrente, en plus des verrous transactionnels).
+CREATE TABLE IF NOT EXISTS batching_offers (
+  id SERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  courier_id INTEGER NOT NULL REFERENCES couriers(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'proposed'
+    CHECK (status IN ('proposed', 'accepted', 'refused', 'expired', 'cancelled')),
+  mode TEXT NOT NULL,
+  added_delay_minutes NUMERIC(8,2),
+  detour_km NUMERIC(8,2),
+  earnings_cents INTEGER NOT NULL DEFAULT 0,
+  route JSONB,
+  expires_at TEXT NOT NULL,
+  refusal_reason TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_batching_offers_one_proposed
+  ON batching_offers (order_id) WHERE status = 'proposed';
+CREATE INDEX IF NOT EXISTS idx_batching_offers_courier
+  ON batching_offers (courier_id, status);
+-- Journal des attributions (statistiques retards/performances).
+CREATE TABLE IF NOT EXISTS batching_assignments (
+  id SERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  courier_id INTEGER NOT NULL REFERENCES couriers(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL,
+  assigned_via TEXT NOT NULL
+    CHECK (assigned_via IN ('offer_accepted', 'manual', 'manual_forced')),
+  added_delay_minutes NUMERIC(8,2),
+  detour_km NUMERIC(8,2),
+  active_orders_at_assignment INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_batching_assignments_courier
+  ON batching_assignments (courier_id, created_at);

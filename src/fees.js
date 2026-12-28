@@ -1,6 +1,7 @@
 // Frais de livraison et de service — règles fixées par Riad (2026-11-14).
-// Livraison : 2,99 $ Saint-Laurent (H4L), 4,99 $ reste de Montréal,
-// 7,99 $ Laval (H7) et Longueuil (J4).
+// Livraison : 2,99 $ Saint-Laurent (H4L), 4,99 $ reste de Montréal
+// (H hors H7), 7,99 $ Laval (H7). Longueuil (J4) RETIRÉ de la
+// zone pilote par décision de Riad le 2026-12-28 : hors-zone.
 // Service : 4,99 $ en livraison, 2,99 $ en cueillette.
 // Prix en cents. Le code postal canadien est validé (format A1A 1A1).
 // B01 (audit 2026-12-28) : zone pilote Grand Montréal seulement —
@@ -42,8 +43,9 @@ export function quoteFees({ postal_code, mode }) {
   } else if (fsa.startsWith('H') && !fsa.startsWith('H7')) {
     delivery_zone = 'montreal';
     delivery_fee_cents = 499;
-  } else if (fsa.startsWith('H7') || fsa.startsWith('J4')) {
-    // Laval / Longueuil : palier historique « plus loin ».
+  } else if (fsa.startsWith('H7')) {
+    // Laval : palier historique « plus loin ». J4 (Longueuil)
+    // tombe dans le hors-zone ci-dessous depuis le 2026-12-28.
     delivery_zone = 'plus-loin';
     delivery_fee_cents = 799;
   } else {

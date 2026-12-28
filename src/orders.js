@@ -324,6 +324,8 @@ function publicOrder(
     courier_id: row.courier_id ?? null,
     courier_name: row.courier_name ?? null,
     courier_requested_at: row.courier_requested_at ?? null,
+    estimated_delivery_at: row.estimated_delivery_at ?? null,
+    delivery_deadline_at: row.delivery_deadline_at ?? null,
     pickup_address: row.pickup_address ?? null,
     pickup_city: row.pickup_city ?? null,
     pickup_postal_code: row.pickup_postal_code ?? null,
@@ -692,6 +694,10 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
   // ET ouvert (étape 2 : is_open, réglé par le commerce lui-même).
   let merchant = null;
   let deliveryDistanceKm = null;
+  // Smart Batching : coordonnées de livraison validées (zone
+  // pilote) stockées sur la commande ; ramassage = commerce.
+  let deliveryLat = null;
+  let deliveryLng = null;
   if (merchantId != null) {
     merchant = await get('SELECT * FROM merchants WHERE id = $1', merchantId);
     if (
@@ -733,6 +739,8 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
       if (!isInDeliveryArea(lat, lng)) {
         return res.status(422).json({ ok: false, error: 'delivery_out_of_zone' });
       }
+      deliveryLat = lat;
+      deliveryLng = lng;
       if (merchant.latitude != null && merchant.longitude != null) {
         const distanceKm = haversineKm(
           Number(merchant.latitude), Number(merchant.longitude), lat, lng,
@@ -822,10 +830,13 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
           delivery_zone, delivery_code, daily_number, handover_code,
           merchant_id, payment_method, commission_pct, commission_cents,
           delivery_distance_km, idempotency_key, idempotency_payload_hash,
+          delivery_latitude, delivery_longitude,
+          pickup_latitude, pickup_longitude,
           created_at, updated_at)
        VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10,
                $11, $12, $13, $14, $15, $15, $16, $17, $18, $19,
-               $20, $21, $22, $23, $24, $26, $27, $25, $25)
+               $20, $21, $22, $23, $24, $26, $27, $28, $29, $30, $31,
+               $25, $25)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -841,6 +852,8 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
       total, fees.delivery_zone, deliveryCode, dailyNumber, handoverCode,
       merchantId, payment.payment_method, commissionPct, commissionCents,
       deliveryDistanceKm, now, idempotencyKey, payloadHash,
+      deliveryLat, deliveryLng,
+      merchant?.latitude ?? null, merchant?.longitude ?? null,
     );
     const created = result.rows[0];
     for (const l of lines) {
@@ -1324,6 +1337,8 @@ ordersRouter.post(
     notifyCourierRequest(full).catch((err) =>
       console.error('[fcm] notifyCourierRequest :', err.message),
     );
+    // Smart Batching : cycle d'attribution si activé (jamais bloquant).
+    import('./batching.js').then((m) => m.maybeRunBatching()).catch(() => {});
     return res.status(201).json({ ok: true, order: full });
   },
 );
@@ -1397,6 +1412,7 @@ export function publicTracking(row) {
             updated_at: row.pos_updated_at ?? null,
           }
         : null,
+    estimated_delivery_at: row.estimated_delivery_at ?? null,
     amount_cents: row.total_cents ?? null,
     payment_method: row.payment_method ?? null,
     delivery_fee_cents: row.delivery_fee_cents ?? null,
@@ -1412,7 +1428,7 @@ ordersRouter.get('/track/:token', rateLimit({ max: 120 }), async (req, res) => {
   }
   const row = await get(
     `SELECT o.status, o.total_cents, o.payment_method,
-            o.tracking_expires_at, o.updated_at,
+            o.tracking_expires_at, o.updated_at, o.estimated_delivery_at,
             o.delivery_fee_cents, m.name AS merchant_name,
             cr.name AS courier_name,
             cp.lat AS pos_lat, cp.lng AS pos_lng,
@@ -1567,6 +1583,8 @@ ordersRouter.post(
     notifyCourierRequest(full).catch((err) =>
       console.error('[fcm] notifyCourierRequest :', err.message),
     );
+    // Smart Batching : cycle d'attribution si activé (jamais bloquant).
+    import('./batching.js').then((m) => m.maybeRunBatching()).catch(() => {});
     return res.json({ ok: true, order: full });
   },
 );

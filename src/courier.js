@@ -269,6 +269,15 @@ courierRouter.post(
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(404).json({ ok: false, error: 'order_not_found' });
     }
+    // Smart Batching activé : nombre max du mode respecté même
+    // par l'acceptation historique (premier qui accepte).
+    const batching = await import('./batching.js').catch(() => null);
+    if (batching) {
+      const can = await batching.courierCanAcceptMore(req.courier.id);
+      if (!can.ok) {
+        return res.status(409).json({ ok: false, error: can.error, mode: can.mode });
+      }
+    }
     const now = new Date().toISOString();
     const result = await run(
       `UPDATE orders SET courier_id = $1, updated_at = $2
@@ -323,7 +332,8 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
     return res.status(409).json({ ok: false, error: 'order_not_ready' });
   }
   await run(
-    'UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3',
+    `UPDATE orders SET status = $1, updated_at = $2,
+       picked_up_at = COALESCE(picked_up_at, $2) WHERE id = $3`,
     'en_livraison', new Date().toISOString(), id,
   );
   const full = await loadOrderWithItems(id);
@@ -360,6 +370,11 @@ courierRouter.post('/courier/deliveries/:id/position', requireCourier, requireCo
          lng = EXCLUDED.lng, updated_at = EXCLUDED.updated_at`,
     id, req.courier.id, lat, lng, now,
   );
+  // Smart Batching : position vivante du livreur + itinéraire/ETA
+  // de ses commandes actives recalculés (jamais bloquant).
+  import('./batching.js')
+    .then((m) => m.recordLivePosition(req.courier.id, lat, lng))
+    .catch(() => {});
   return res.json({ ok: true, position: { lat, lng, updated_at: now } });
 });
 
