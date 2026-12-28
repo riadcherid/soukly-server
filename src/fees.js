@@ -1,8 +1,12 @@
 // Frais de livraison et de service — règles fixées par Riad (2026-11-14).
 // Livraison : 2,99 $ Saint-Laurent (H4L), 4,99 $ reste de Montréal,
-// 7,99 $ plus loin (Laval, Longueuil, environs).
+// 7,99 $ Laval (H7) et Longueuil (J4).
 // Service : 4,99 $ en livraison, 2,99 $ en cueillette.
 // Prix en cents. Le code postal canadien est validé (format A1A 1A1).
+// B01 (audit 2026-12-28) : zone pilote Grand Montréal seulement —
+// tout autre code postal canadien est HORS ZONE (deliverable
+// false), plus de repli « plus loin » pour tout le Canada. La
+// zone exacte du pilote reste à confirmer par Riad.
 
 const SERVICE_DELIVERY_CENTS = 499;
 const SERVICE_PICKUP_CENTS = 299;
@@ -11,6 +15,7 @@ export function quoteFees({ postal_code, mode }) {
   if (mode === 'cueillette') {
     return {
       postal_valid: true,
+      deliverable: true,
       delivery_zone: 'cueillette',
       delivery_fee_cents: 0,
       service_fee_cents: SERVICE_PICKUP_CENTS,
@@ -21,6 +26,7 @@ export function quoteFees({ postal_code, mode }) {
   if (!/^[A-Z]\d[A-Z]\d[A-Z]\d$/.test(postal)) {
     return {
       postal_valid: false,
+      deliverable: false,
       delivery_zone: null,
       delivery_fee_cents: null,
       service_fee_cents: SERVICE_DELIVERY_CENTS,
@@ -36,13 +42,23 @@ export function quoteFees({ postal_code, mode }) {
   } else if (fsa.startsWith('H') && !fsa.startsWith('H7')) {
     delivery_zone = 'montreal';
     delivery_fee_cents = 499;
-  } else {
+  } else if (fsa.startsWith('H7') || fsa.startsWith('J4')) {
+    // Laval / Longueuil : palier historique « plus loin ».
     delivery_zone = 'plus-loin';
     delivery_fee_cents = 799;
+  } else {
+    return {
+      postal_valid: true,
+      deliverable: false,
+      delivery_zone: 'hors-zone',
+      delivery_fee_cents: null,
+      service_fee_cents: SERVICE_DELIVERY_CENTS,
+    };
   }
 
   return {
     postal_valid: true,
+    deliverable: true,
     delivery_zone,
     delivery_fee_cents,
     service_fee_cents: SERVICE_DELIVERY_CENTS,
@@ -93,4 +109,14 @@ export function quoteDistanceFee(distanceKm, radiusKm = null) {
     return { deliverable: false, distance_km: rounded, delivery_fee_cents: null };
   }
   return { deliverable: true, distance_km: rounded, delivery_fee_cents: tier.fee_cents };
+}
+
+/// Boîte englobante du Grand Montréal (B01) : des coordonnées de
+/// livraison hors de cette zone sont incohérentes avec le pilote,
+/// même si le code postal dit le contraire.
+export function isInDeliveryArea(lat, lng) {
+  const la = Number(lat);
+  const ln = Number(lng);
+  return Number.isFinite(la) && Number.isFinite(ln) &&
+    la >= 45.15 && la <= 45.95 && ln >= -74.35 && ln <= -73.15;
 }

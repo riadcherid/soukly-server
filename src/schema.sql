@@ -957,3 +957,28 @@ BEGIN
       ON user_roles (courier_id) WHERE courier_id IS NOT NULL;
   END IF;
 END $$;
+
+-- S04/S05/B03 (audit ChatGPT 2026-12-28, serveur 0.8.10) :
+-- source explicite des commandes, expiration du lien de suivi,
+-- idempotence des demandes manuelles par commerce, métadonnées
+-- des fichiers uploadés (propriétaire/usage/visibilité).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_source TEXT
+  NOT NULL DEFAULT 'marketplace';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_expires_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_idempotency_key TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_idempotency_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_idempotency
+  ON orders (merchant_id, merchant_idempotency_key)
+  WHERE merchant_idempotency_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS uploaded_files (
+  image_key TEXT PRIMARY KEY,
+  owner_type TEXT NOT NULL,
+  owner_id INTEGER,
+  purpose TEXT NOT NULL,
+  order_id INTEGER,
+  visibility TEXT NOT NULL DEFAULT 'public'
+    CHECK (visibility IN ('public', 'private')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_uploaded_files_owner
+  ON uploaded_files (owner_type, owner_id, purpose);

@@ -68,7 +68,12 @@ import {
   signMerchantToken,
 } from './merchants.js';
 import { publicCourier, signCourierToken } from './courier.js';
-import { adminEnvConfigured, getSetting, requireAdmin } from './admin.js';
+import {
+  adminEnvConfigured,
+  adminSessionVersion,
+  getSetting,
+  requireAdmin,
+} from './admin.js';
 import { notifyAccountDecision } from './notifications.js';
 import { validateFullAddress } from './address.js';
 import { linkAccountToIdentity } from './identity.js';
@@ -1244,11 +1249,12 @@ authV2Router.post('/auth/v2/admin/verify', rateLimit({ max: 30 }), async (req, r
   });
   if (!verified.ok) return codeErrorResponse(res, verified);
   await logSecurityEvent('admin', null, 'admin_login_success');
+  const asv = await adminSessionVersion();
   return res.json({
     ok: true,
     role: 'admin',
     token: jwt.sign(
-      { role: 'admin', email: payload.email },
+      { role: 'admin', email: payload.email, asv },
       JWT_SECRET,
       { expiresIn: '12h' },
     ),

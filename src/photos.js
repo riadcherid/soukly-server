@@ -12,6 +12,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import multer from 'multer';
 import { requireAdmin } from './admin.js';
+import { get, run } from './db.js';
+import { JWT_SECRET, safeEqual } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const UPLOAD_DIR = path.join(__dirname, '..', 'data', 'uploads');
@@ -36,6 +38,54 @@ const EXT_TO_MIME = {
 export function photoUrl(image_key) {
   if (!image_key) return null;
   return `/api/images/${encodeURIComponent(String(image_key))}`;
+}
+
+// S04 : preuves de livraison privées — URL signée courte durée
+// (HMAC dérivé du secret serveur, jamais le secret lui-même).
+// Sans signature valide, /api/images refuse les fichiers privés.
+const PRIVATE_URL_TTL_MS = 2 * 60 * 60 * 1000;
+function privateSignature(key, exp) {
+  return crypto
+    .createHmac('sha256', `soukly-images:${JWT_SECRET}`)
+    .update(`${key}.${exp}`)
+    .digest('base64url');
+}
+export function privatePhotoUrl(image_key, now = Date.now()) {
+  if (!image_key) return null;
+  const key = String(image_key);
+  const exp = now + PRIVATE_URL_TTL_MS;
+  return `/api/images/${encodeURIComponent(key)}?exp=${exp}&sig=${privateSignature(key, exp)}`;
+}
+export function isValidPrivateSignature(key, exp, sig, now = Date.now()) {
+  const expiry = Number(exp);
+  if (!Number.isFinite(expiry) || expiry < now || !sig) return false;
+  return safeEqual(String(sig), privateSignature(String(key), expiry));
+}
+
+/// Métadonnées d'un fichier uploadé (S04) : propriétaire, usage,
+/// visibilité. Best effort journalisé : un échec d'écriture ne
+/// doit pas perdre l'upload, mais les usages sensibles (avis,
+/// preuve) vérifient ensuite la propriété en base.
+export async function registerUploadedFile({
+  imageKey, ownerType, ownerId = null, purpose, orderId = null,
+  visibility = 'public',
+}) {
+  if (!imageKey) return;
+  try {
+    await run(
+      `INSERT INTO uploaded_files
+         (image_key, owner_type, owner_id, purpose, order_id, visibility, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (image_key) DO UPDATE SET
+         owner_type = EXCLUDED.owner_type, owner_id = EXCLUDED.owner_id,
+         purpose = EXCLUDED.purpose, order_id = EXCLUDED.order_id,
+         visibility = EXCLUDED.visibility`,
+      imageKey, ownerType, ownerId, purpose, orderId, visibility,
+      new Date().toISOString(),
+    );
+  } catch (err) {
+    console.error('[photos] métadonnées upload :', err.message);
+  }
 }
 
 /// Supprime le fichier d'une photo uploadée (suppression de la
@@ -114,16 +164,74 @@ export function hasValidImageMagic(buffer, mimeType) {
   return false;
 }
 
-/// Lit l'en-tête du fichier uploadé et vérifie sa signature.
+/// Retire les métadonnées EXIF (GPS, appareil) sans réencoder :
+/// segment APP1 JPEG, chunk eXIf PNG, chunk EXIF WebP (S04).
+export function stripImageExif(buffer, mimeType) {
+  try {
+    if (mimeType === 'image/jpeg' && buffer.length > 4) {
+      const parts = [buffer.subarray(0, 2)];
+      let offset = 2;
+      while (offset + 4 <= buffer.length) {
+        if (buffer[offset] !== 0xff) break;
+        const marker = buffer[offset + 1];
+        if (marker === 0xda) { parts.push(buffer.subarray(offset)); offset = buffer.length; break; }
+        const length = buffer.readUInt16BE(offset + 2);
+        if (length < 2 || offset + 2 + length > buffer.length) break;
+        const isExif = marker === 0xe1 &&
+          buffer.toString('ascii', offset + 4, offset + 10) === 'Exif\0\0';
+        if (!isExif) parts.push(buffer.subarray(offset, offset + 2 + length));
+        offset += 2 + length;
+      }
+      if (offset < buffer.length) parts.push(buffer.subarray(offset));
+      return Buffer.concat(parts);
+    }
+    if (mimeType === 'image/png' && buffer.length > 8) {
+      const parts = [buffer.subarray(0, 8)];
+      let offset = 8;
+      while (offset + 12 <= buffer.length) {
+        const length = buffer.readUInt32BE(offset);
+        const type = buffer.toString('ascii', offset + 4, offset + 8);
+        const end = offset + 12 + length;
+        if (end > buffer.length) break;
+        if (type !== 'eXIf') parts.push(buffer.subarray(offset, end));
+        offset = end;
+        if (type === 'IEND') break;
+      }
+      if (offset < buffer.length) parts.push(buffer.subarray(offset));
+      return Buffer.concat(parts);
+    }
+    if (mimeType === 'image/webp' && buffer.length > 12) {
+      const parts = [];
+      let offset = 12;
+      while (offset + 8 <= buffer.length) {
+        const type = buffer.toString('ascii', offset, offset + 4);
+        const length = buffer.readUInt32LE(offset + 4);
+        const end = offset + 8 + length + (length % 2);
+        if (end > buffer.length) break;
+        if (type !== 'EXIF') parts.push(buffer.subarray(offset, end));
+        offset = end;
+      }
+      const body = Buffer.concat([Buffer.from('WEBP'), ...parts]);
+      const header = Buffer.alloc(8);
+      header.write('RIFF', 0, 'ascii');
+      header.writeUInt32LE(body.length, 4);
+      return Buffer.concat([header, body]);
+    }
+  } catch {
+    return buffer;
+  }
+  return buffer;
+}
+
+/// Vérifie la signature réelle du fichier et retire l'EXIF.
 /// Fichier invalide = supprimé du disque, renvoie false.
 export function validateUploadedPhoto(file) {
   if (!file) return false;
   try {
-    const fd = fs.openSync(file.path, 'r');
-    const header = Buffer.alloc(16);
-    const read = fs.readSync(fd, header, 0, 16, 0);
-    fs.closeSync(fd);
-    if (hasValidImageMagic(header.subarray(0, read), file.mimetype)) {
+    const buffer = fs.readFileSync(file.path);
+    if (hasValidImageMagic(buffer.subarray(0, 16), file.mimetype)) {
+      const clean = stripImageExif(buffer, file.mimetype);
+      if (clean.length !== buffer.length) fs.writeFileSync(file.path, clean);
       return true;
     }
   } catch {
@@ -164,6 +272,10 @@ uploadRouter.post('/upload-photo', requireAdmin, (req, res) => {
     if (!validateUploadedPhoto(req.file)) {
       return res.status(400).json({ ok: false, error: 'invalid_file_type' });
     }
+    registerUploadedFile({
+      imageKey: req.file.filename, ownerType: 'admin',
+      purpose: 'product', visibility: 'public',
+    });
     return res.status(201).json({
       ok: true,
       image_key: req.file.filename,
@@ -180,7 +292,7 @@ export const imagesRouter = Router();
 // GET /api/images/:key — servir une photo uploadée (lecture publique).
 // La clé est validée (caractères sûrs uniquement, extension image) pour
 // empêcher toute traversée de chemin hors du dossier d'upload.
-imagesRouter.get('/:key', (req, res) => {
+imagesRouter.get('/:key', async (req, res) => {
   const key = String(req.params.key || '');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(key) || key.includes('..')) {
     return res.status(404).json({ ok: false, error: 'image_not_found' });
@@ -197,9 +309,36 @@ imagesRouter.get('/:key', (req, res) => {
   if (!fs.existsSync(filePath)) {
     return res.status(404).json({ ok: false, error: 'image_not_found' });
   }
+  // S04 : fichier privé (preuve de livraison) = signature courte
+  // durée obligatoire, aucun cache public. La référence dans
+  // orders.dropoff_photo_key protège aussi les anciennes preuves
+  // uploadées avant la table de métadonnées.
+  let isPrivate = false;
+  try {
+    const meta = await get(
+      'SELECT visibility FROM uploaded_files WHERE image_key = $1', key,
+    );
+    if (meta?.visibility === 'private') isPrivate = true;
+    if (!isPrivate) {
+      const proof = await get(
+        'SELECT id FROM orders WHERE dropoff_photo_key = $1 LIMIT 1', key,
+      );
+      if (proof) isPrivate = true;
+    }
+  } catch {
+    // Base momentanément illisible : fail closed pour ce fichier.
+    return res.status(503).json({ ok: false, error: 'image_unavailable' });
+  }
+  if (isPrivate &&
+      !isValidPrivateSignature(key, req.query.exp, req.query.sig)) {
+    return res.status(404).json({ ok: false, error: 'image_not_found' });
+  }
   res.setHeader('Content-Type', mime);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Disposition', 'inline');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader(
+    'Cache-Control',
+    isPrivate ? 'private, no-store' : 'public, max-age=86400',
+  );
   return res.sendFile(filePath);
 });

@@ -191,12 +191,12 @@ test('schéma et montage v31 : colonne, table favoris, routes, version', () => {
     'utf8',
   );
   assert.ok(index.includes("app.use('/api', favoritesRouter)"));
-  assert.ok(index.includes("version: '0.8.9'"));
+  assert.ok(index.includes("version: '0.8.10'"));
 
   const pkg = JSON.parse(
     fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
   );
-  assert.equal(pkg.version, '0.8.9');
+  assert.equal(pkg.version, '0.8.10');
 
   const reviews = fs.readFileSync(
     new URL('../src/reviews.js', import.meta.url),

@@ -21,12 +21,14 @@ import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import {
   isValidHandoverCode,
   loadOrderWithItems,
+  publicCourierRequestOrder,
   serializeOrdersWithItems,
 } from './orders.js';
 import { sendOrderReceipt } from './email.js';
 import {
   photoUpload,
   photoUploadError,
+  registerUploadedFile,
   validateUploadedPhoto,
 } from './photos.js';
 import {
@@ -247,7 +249,8 @@ courierRouter.get('/courier/requests', requireCourier, requireCourierBusiness, a
        AND o.status IN ('en_preparation', 'prete')
      ORDER BY o.courier_requested_at, o.id`,
   );
-  const orders = await serializeOrdersWithItems(rows);
+  // S04 : DTO minimal sans données personnelles avant acceptation.
+  const orders = rows.map(publicCourierRequestOrder);
   return res.json({ ok: true, orders });
 });
 
@@ -463,6 +466,11 @@ courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, requ
       'UPDATE orders SET dropoff_photo_key = $1, updated_at = $2 WHERE id = $3',
       req.file.filename, new Date().toISOString(), id,
     );
+    await registerUploadedFile({
+      imageKey: req.file.filename, ownerType: 'courier',
+      ownerId: req.courier.id, purpose: 'dropoff_proof',
+      orderId: id, visibility: 'private',
+    });
     return res.status(201).json({ ok: true, order: await loadOrderWithItems(id) });
   });
 });

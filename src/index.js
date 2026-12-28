@@ -83,7 +83,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.8.9' });
+  res.json({ ok: true, service: 'soukly-server', version: '0.8.10' });
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).
@@ -93,6 +93,7 @@ app.get('/privacy', (req, res) => {
 
 // Suivi client sans compte (lien partagé par le commerce, v29).
 app.get('/track/:token', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.type('html').send(TRACKING_HTML);
 });
 

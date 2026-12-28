@@ -43,6 +43,7 @@ import {
   photoUpload,
   photoUploadError,
   photoUrl,
+  registerUploadedFile,
   validateUploadedPhoto,
 } from './photos.js';
 
@@ -143,6 +144,21 @@ function photoKeyExists(key) {
     return false;
   }
   return fs.existsSync(filePath);
+}
+
+/// S04 : la photo appartient-elle à ce client (upload d'avis
+/// enregistré) ? Une clé devinée ou celle d'un autre compte est
+/// refusée. `alreadyAttached` couvre l'édition d'un avis existant
+/// dont les photos datent d'avant les métadonnées.
+export async function customerOwnsReviewPhoto(customerId, key, alreadyAttached = []) {
+  if (alreadyAttached.includes(key)) return true;
+  const row = await get(
+    `SELECT image_key FROM uploaded_files
+      WHERE image_key = $1 AND owner_type = 'client'
+        AND owner_id = $2 AND purpose = 'review'`,
+    key, customerId,
+  );
+  return Boolean(row);
 }
 
 /// Validation pure d'un avis entrant pour une cible donnée.
@@ -510,7 +526,7 @@ reviewsRouter.post(
   requireVerifiedCustomer,
   rateLimit({ max: 60 }),
   (req, res) => {
-    photoUpload.single('photo')(req, res, (err) => {
+    photoUpload.single('photo')(req, res, async (err) => {
       if (err) {
         const { status, body } = photoUploadError(err);
         return res.status(status).json(body);
@@ -521,6 +537,11 @@ reviewsRouter.post(
       if (!validateUploadedPhoto(req.file)) {
         return res.status(400).json({ ok: false, error: 'invalid_file_type' });
       }
+      await registerUploadedFile({
+        imageKey: req.file.filename, ownerType: 'client',
+        ownerId: req.customer.id, purpose: 'review',
+        visibility: 'public',
+      });
       return res.status(201).json({
         ok: true,
         image_key: req.file.filename,
@@ -642,6 +663,9 @@ reviewsRouter.post(
       for (const photoKey of fields.photos) {
         if (!photoKeyExists(photoKey)) {
           return res.status(400).json({ ok: false, error: 'photo_not_found' });
+        }
+        if (!await customerOwnsReviewPhoto(req.customer.id, photoKey)) {
+          return res.status(403).json({ ok: false, error: 'photo_not_owned' });
         }
       }
       parsed.push({ ...target, fields });
@@ -800,6 +824,11 @@ reviewsRouter.patch(
     for (const photoKey of fields.photos) {
       if (!photoKeyExists(photoKey)) {
         return res.status(400).json({ ok: false, error: 'photo_not_found' });
+      }
+      if (!await customerOwnsReviewPhoto(
+        req.customer.id, photoKey, jsonArray(existing.photos),
+      )) {
+        return res.status(403).json({ ok: false, error: 'photo_not_owned' });
       }
     }
     await run(

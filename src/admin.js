@@ -40,11 +40,39 @@ export function adminEnvConfigured(env = process.env) {
   );
 }
 
+/// Version de session admin (S05) : les JWT admin portent `asv` ;
+/// POST /api/admin/sessions/revoke-all l'incrémente et tous les
+/// anciens JWT admin sont refusés. L'ancien ADMIN_TOKEN reste
+/// accepté tant que la connexion courriel+MFA n'est pas activée
+/// en production (décision Riad) ; sa rotation reste le levier.
+export async function adminSessionVersion() {
+  const stored = await getSetting('admin_session_version');
+  return Number(stored?.version) || 0;
+}
+
+/// Journal d'audit admin (S05) : actions sensibles attribuables
+/// (via jeton historique ou JWT courriel), sans donnée personnelle
+/// ni secret — comptes et identifiants internes seulement.
+export async function logAdminEvent(req, event, metadata = {}) {
+  try {
+    await run(
+      `INSERT INTO security_events (role, account_id, event, metadata, created_at)
+       VALUES ('admin', NULL, $1, $2::jsonb, $3)`,
+      event,
+      JSON.stringify({ via: req?.admin?.via || null, ...metadata }),
+      new Date().toISOString(),
+    );
+  } catch (err) {
+    console.error('[admin] journal audit :', err.message);
+  }
+}
+
 /// Routes /api/admin/* : jeton historique ADMIN_TOKEN OU jeton JWT
 /// admin (auth v22, obtenu par courriel + mot de passe + code MFA,
-/// rôle 'admin', 12 h). Aucun des deux configuré = 503
-/// admin_not_configured ; jeton absent/invalide = 401.
-export function requireAdmin(req, res, next) {
+/// rôle 'admin', 12 h, version de session révocable). Aucun des
+/// deux configuré = 503 admin_not_configured ; jeton absent,
+/// invalide ou révoqué = 401.
+export async function requireAdmin(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
   if (token && ADMIN_TOKEN && safeEqual(token, ADMIN_TOKEN)) {
@@ -59,6 +87,10 @@ export function requireAdmin(req, res, next) {
         payload.role === 'admin' &&
         (!expectedAdminEmail || normalizeEmail(payload.email) === expectedAdminEmail)
       ) {
+        const current = await adminSessionVersion();
+        if ((Number(payload.asv) || 0) !== current) {
+          return res.status(401).json({ ok: false, error: 'admin_auth_required' });
+        }
         req.admin = { via: 'jwt', email: payload.email || null };
         return next();
       }
@@ -256,20 +288,21 @@ async function getDangerPasswordHash() {
 }
 
 // Vérifie le mot de passe fourni : { ok: true } ou { ok: false, error }.
-// Tant qu'aucun mot de passe n'est défini (ancienne appli, avant la
-// première définition), la suppression reste possible sans mot de
-// passe — dès qu'il est défini, il est exigé partout.
+// S05 fail closed : sans mot de passe de Zone dangereuse défini,
+// AUCUNE suppression de compte n'est possible (l'admin le définit
+// d'abord dans l'app). Limite d'essais vérifiée AVANT bcrypt.
 const dangerAttempts = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
 
-async function verifyDangerPassword(password) {
-  const hash = await getDangerPasswordHash();
-  if (!hash) return { ok: true };
+export async function verifyDangerPassword(password, hashOverride) {
+  const hash = hashOverride !== undefined
+    ? hashOverride
+    : await getDangerPasswordHash();
+  if (!hash) return { ok: false, error: 'danger_password_not_set' };
   const given = String(password || '');
   if (!given) return { ok: false, error: 'danger_password_required' };
+  const attempt = dangerAttempts.check('danger-password');
+  if (!attempt.allowed) return { ok: false, error: 'too_many_attempts' };
   if (!bcrypt.compareSync(given, hash)) {
-    // Audit : borner le balayage du mot de passe de zone dangereuse.
-    const attempt = dangerAttempts.check('danger-password');
-    if (!attempt.allowed) return { ok: false, error: 'too_many_attempts' };
     return { ok: false, error: 'danger_password_invalid' };
   }
   dangerAttempts.reset('danger-password');
@@ -304,7 +337,20 @@ adminRouter.post('/danger-password', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'password_too_short' });
   }
   await setSetting('danger_password', { hash: bcrypt.hashSync(next, 10) });
+  await logAdminEvent(req, existing
+    ? 'admin_danger_password_changed'
+    : 'admin_danger_password_set');
   return res.json({ ok: true, has_password: true });
+});
+
+// POST /api/admin/sessions/revoke-all — révoquer tous les JWT
+// admin émis (S05) : incrémente la version de session. L'ancien
+// ADMIN_TOKEN n'est pas concerné (rotation dans l'environnement).
+adminRouter.post('/sessions/revoke-all', async (req, res) => {
+  const next = (await adminSessionVersion()) + 1;
+  await setSetting('admin_session_version', { version: next });
+  await logAdminEvent(req, 'admin_sessions_revoked', { version: next });
+  return res.json({ ok: true, revoked: true });
 });
 
 // GET /api/admin/customers — liste des comptes (nom d'utilisateur,
@@ -350,6 +396,10 @@ adminRouter.post('/customers/delete-selected', async (req, res) => {
   }
   const result = await transaction(async (db) => {
     await db.run(
+      'DELETE FROM reviews WHERE order_id IN (SELECT id FROM orders WHERE customer_id = ANY($1)) OR reviewer_id = ANY($1)',
+      clean,
+    );
+    await db.run(
       'DELETE FROM order_messages WHERE order_id IN (SELECT id FROM orders WHERE customer_id = ANY($1))',
       clean,
     );
@@ -362,11 +412,23 @@ adminRouter.post('/customers/delete-selected', async (req, res) => {
       clean,
     );
     const orders = await db.run('DELETE FROM orders WHERE customer_id = ANY($1)', clean);
+    // Réconciliation identité unique (S05) : liens de rôle et
+    // jetons d'appareil du client supprimés avec le compte.
+    await db.run('DELETE FROM user_roles WHERE customer_id = ANY($1)', clean);
+    await db.run(
+      "DELETE FROM device_tokens WHERE owner_type = 'client' AND owner_id = ANY($1)",
+      clean,
+    );
     const customers = await db.run('DELETE FROM customers WHERE id = ANY($1)', clean);
     return {
       deleted_customers: customers.rowCount,
       deleted_orders: orders.rowCount,
     };
+  });
+  await logAdminEvent(req, 'admin_customers_deleted', {
+    ids: clean,
+    deleted_customers: result.deleted_customers,
+    deleted_orders: result.deleted_orders,
   });
   return res.json({ ok: true, ...result });
 });
@@ -382,6 +444,14 @@ adminRouter.post('/customers/delete-selected', async (req, res) => {
 // sans ON DELETE. Ne touche jamais aux produits, rayons, réglages ou
 // à l'inventaire.
 adminRouter.delete('/customers', async (req, res) => {
+  // S05 : suppression globale désactivée en production — elle
+  // effaçait aussi les demandes manuelles sans client et les
+  // écritures à conserver. La suppression ciblée (delete-selected,
+  // mot de passe Zone dangereuse) reste le chemin normal.
+  if (process.env.NODE_ENV === 'production') {
+    await logAdminEvent(req, 'admin_mass_delete_refused');
+    return res.status(403).json({ ok: false, error: 'mass_delete_disabled' });
+  }
   const check = await verifyDangerPassword(req.body?.danger_password);
   if (!check.ok) return dangerPasswordError(res, check);
   const result = await transaction(async (db) => {

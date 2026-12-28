@@ -48,6 +48,7 @@ import {
 import {
   photoUpload,
   photoUploadError,
+  registerUploadedFile,
   photoUrl,
   validateUploadedPhoto,
 } from './photos.js';
@@ -1005,7 +1006,7 @@ merchantsRouter.get('/merchants/me/categories', requireMerchant, async (req, res
 // Réponse : { ok, image_key, mime_type, size } ; passer ensuite
 // image_key à la création / modification du produit.
 merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, (req, res) => {
-  photoUpload.single('photo')(req, res, (err) => {
+  photoUpload.single('photo')(req, res, async (err) => {
     if (err) {
       const { status, body } = photoUploadError(err);
       return res.status(status).json(body);
@@ -1016,6 +1017,11 @@ merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, (req, res) =
     if (!validateUploadedPhoto(req.file)) {
       return res.status(400).json({ ok: false, error: 'invalid_file_type' });
     }
+    await registerUploadedFile({
+      imageKey: req.file.filename, ownerType: 'merchant',
+      ownerId: req.merchant.id, purpose: 'product',
+      visibility: 'public',
+    });
     return res.status(201).json({
       ok: true,
       image_key: req.file.filename,

@@ -21,6 +21,7 @@ import {
   photoUrl,
   photoUpload,
   photoUploadError,
+  registerUploadedFile,
   validateUploadedPhoto,
 } from './photos.js';
 import {
@@ -659,6 +660,11 @@ authRouter.post('/auth/me/photo', requireAuth, (req, res) => {
       'UPDATE customers SET photo_key = $1 WHERE id = $2 RETURNING *',
       req.file.filename, req.customer.id,
     );
+    await registerUploadedFile({
+      imageKey: req.file.filename, ownerType: 'client',
+      ownerId: req.customer.id, purpose: 'profile',
+      visibility: 'public',
+    });
     const customer = result.rows[0];
     return res.status(201).json({
       ok: true,

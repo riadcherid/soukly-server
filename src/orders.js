@@ -8,10 +8,15 @@ import crypto from 'node:crypto';
 import { all, get, run, transaction } from './db.js';
 import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { requireAdmin } from './admin.js';
-import { haversineKm, quoteDistanceFee, quoteFees } from './fees.js';
+import {
+  haversineKm,
+  isInDeliveryArea,
+  quoteDistanceFee,
+  quoteFees,
+} from './fees.js';
 import { computeOrderTaxes } from './taxes.js';
 import { sendOrderReceipt } from './email.js';
-import { photoUrl } from './photos.js';
+import { privatePhotoUrl } from './photos.js';
 import {
   notifyCourierAssigned,
   notifyCourierRequest,
@@ -273,6 +278,7 @@ function publicOrder(
   return {
     id: row.id,
     merchant_id: row.merchant_id ?? null,
+    order_source: row.order_source ?? 'marketplace',
     merchant_name: row.merchant_name ?? null,
     commission_pct: includeCommission
       ? row.commission_pct == null
@@ -331,11 +337,62 @@ function publicOrder(
       row.delivery_longitude == null ? null : Number(row.delivery_longitude),
     package_details: row.package_details ?? null,
     client_name: row.client_name ?? null,
-    dropoff_photo_url: photoUrl(row.dropoff_photo_key),
+    // S04 : preuve de livraison privée, URL signée courte durée.
+    dropoff_photo_url: privatePhotoUrl(row.dropoff_photo_key),
     created_at: row.created_at,
     updated_at: row.updated_at,
     items: (items || []).map(publicItem),
   };
+}
+
+/// DTO demande de livreur NON assignée (S04) : un livreur qui n'a
+/// pas encore accepté ne voit aucune donnée personnelle du client
+/// (ni nom, ni téléphone, ni adresse précise, ni coordonnées de
+/// livraison, ni contenu du panier). Seulement commerce, ramassage,
+/// ville/zone de livraison, distance, frais et montant à encaisser.
+/// Après acceptation, la livraison assignée donne le détail complet.
+export function publicCourierRequestOrder(row) {
+  const full = publicOrder(row, [], {});
+  return {
+    ...full,
+    customer_id: null,
+    customer_name: null,
+    customer_email: null,
+    client_name: null,
+    address: null,
+    postal_code: row.postal_code
+      ? `${String(row.postal_code).replace(/\s+/g, '').slice(0, 3)} ***`
+      : null,
+    phone: null,
+    note: null,
+    delivery_latitude: null,
+    delivery_longitude: null,
+    dropoff_photo_url: null,
+    items: [],
+  };
+}
+
+/// Validation adresse de livraison (B01) : adresse complète, ville,
+/// code postal dans la zone pilote, pays Canada, téléphone
+/// joignable. Cueillette : aucune adresse de livraison exigée.
+/// Renvoie le code d'erreur ou null. `fallbackPhone` = téléphone
+/// du compte client quand le corps n'en donne pas.
+export function validateDeliveryDetails(body, mode, fallbackPhone = null) {
+  if (mode !== 'livraison') return null;
+  const address = String(body?.address || '').trim();
+  if (address.length < 5) return 'address_required';
+  if (!String(body?.city || '').trim()) return 'city_required';
+  const fees = quoteFees({ postal_code: body?.postal_code, mode });
+  if (!fees.postal_valid) return 'postal_invalid';
+  if (!fees.deliverable) return 'delivery_out_of_zone';
+  const country = normalizeCountry(body?.country) || 'Canada';
+  if (country !== 'Canada') return 'country_invalid';
+  const phoneDigits = String(body?.phone || fallbackPhone || '')
+    .replace(/\D/g, '');
+  if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+    return 'phone_required';
+  }
+  return null;
 }
 
 export async function loadOrderWithItems(orderId, options = {}) {
@@ -395,12 +452,31 @@ async function recomputeTotals(db, order) {
   const items = await db.all(
     `SELECT oi.*, p.category_key, p.sold_by_weight, p.prepared, p.tax_exempt, p.deposit_cents,
             rp.deposit_cents AS replacement_deposit_cents
-     FROM order_items oi JOIN products p ON p.id = oi.product_id
+     FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id
      LEFT JOIN products rp ON rp.id = oi.replacement_product_id
      WHERE oi.order_id = $1`,
     order.id,
   );
   const itemsTotal = items.reduce((sum, it) => sum + it.line_total_cents, 0);
+  // B03 : demande manuelle — le montant à encaisser entré par le
+  // commerce est le total, stable. Pas de taxes ni de frais ajoutés
+  // par un recalcul de collecte (la ligne sans produit du catalogue
+  // ne doit ni disparaître ni gonfler le total).
+  if (order.order_source === 'manual_delivery') {
+    const allFinalManual = items.length > 0 &&
+      items.every((it) => it.status !== 'a_collecter');
+    await db.run(
+      `UPDATE orders SET total_cents = $1, final_total_cents = $2,
+         tps_cents = 0, tvq_cents = 0, deposit_cents = 0, updated_at = $3
+       WHERE id = $4`,
+      itemsTotal, allFinalManual ? itemsTotal : null,
+      new Date().toISOString(), order.id,
+    );
+    return {
+      total: itemsTotal,
+      final_total_cents: allFinalManual ? itemsTotal : null,
+    };
+  }
   const taxes = computeOrderTaxes(
     items.map((it) => ({
       categoryKey: it.category_key,
@@ -506,8 +582,27 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
 
   const postal_code = String(body.postal_code || '').trim();
   let fees = quoteFees({ postal_code, mode });
-  if (mode === 'livraison' && !fees.postal_valid) {
-    return res.status(400).json({ ok: false, error: 'postal_invalid' });
+  // B01 : adresse complète + zone pilote + téléphone, validés
+  // côté serveur avant tout calcul (jamais de commande hors zone
+  // ou sans adresse de livraison).
+  const deliveryError = validateDeliveryDetails(body, mode, req.customer.phone);
+  if (deliveryError) {
+    const status = deliveryError === 'delivery_out_of_zone' ? 422 : 400;
+    return res.status(status).json({ ok: false, error: deliveryError });
+  }
+
+  if (mode === 'livraison' &&
+      (body.latitude != null && body.latitude !== '' ||
+       body.longitude != null && body.longitude !== '')) {
+    const lat = Number(body.latitude);
+    const lng = Number(body.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ ok: false, error: 'position_invalid' });
+    }
+    if (!isInDeliveryArea(lat, lng)) {
+      return res.status(422).json({ ok: false, error: 'delivery_out_of_zone' });
+    }
   }
 
   const tip_cents = Math.max(0, Math.floor(Number(body.tip_cents) || 0));
@@ -632,6 +727,11 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
         !Number.isFinite(lng) || lng < -180 || lng > 180
       ) {
         return res.status(400).json({ ok: false, error: 'position_invalid' });
+      }
+      // B01 : coordonnées incohérentes avec la zone pilote refusées,
+      // même avec un code postal valide.
+      if (!isInDeliveryArea(lat, lng)) {
+        return res.status(422).json({ ok: false, error: 'delivery_out_of_zone' });
       }
       if (merchant.latitude != null && merchant.longitude != null) {
         const distanceKm = haversineKm(
@@ -979,11 +1079,16 @@ export function validateCourierRequestDetails(body) {
   ) {
     return { error: 'pickup_postal_invalid' };
   }
-  if (
-    fields.delivery_postal_code &&
-    !postalRe.test(fields.delivery_postal_code)
-  ) {
+  // B01 : code postal de livraison obligatoire et dans la zone
+  // pilote, même règle que la commande client.
+  if (!fields.delivery_postal_code ||
+      !postalRe.test(fields.delivery_postal_code)) {
     return { error: 'delivery_postal_invalid' };
+  }
+  if (!quoteFees({
+    postal_code: fields.delivery_postal_code, mode: 'livraison',
+  }).deliverable) {
+    return { error: 'delivery_out_of_zone' };
   }
   const amount = body?.amount_cents;
   if (
@@ -1018,6 +1123,13 @@ export function validateCourierRequestDetails(body) {
     fields.delivery_longitude === undefined
   ) {
     return { error: 'position_invalid' };
+  }
+  // B01 : coordonnées de livraison hors Grand Montréal = refus,
+  // même avec un code postal de la zone.
+  if (fields.delivery_latitude != null &&
+      fields.delivery_longitude != null &&
+      !isInDeliveryArea(fields.delivery_latitude, fields.delivery_longitude)) {
+    return { error: 'delivery_out_of_zone' };
   }
   return { fields };
 }
@@ -1089,6 +1201,34 @@ ordersRouter.post(
   async (req, res) => {
     const { error, fields } = validateCourierRequestDetails(req.body);
     if (error) return res.status(400).json({ ok: false, error });
+    // B03 : idempotence par commerce (double tap / reprise réseau
+    // ne crée pas deux demandes). Clé facultative pour compatibilité.
+    const merchantIdempotencyKey = normalizeIdempotencyKey(
+      req.headers['idempotency-key'] || req.body?.idempotency_key,
+    );
+    if (merchantIdempotencyKey === undefined) {
+      return res.status(400).json({ ok: false, error: 'idempotency_key_invalid' });
+    }
+    const merchantPayloadHash = merchantIdempotencyKey
+      ? crypto.createHash('sha256')
+          .update(JSON.stringify(fields)).digest('hex')
+      : null;
+    if (merchantIdempotencyKey) {
+      const existing = await get(
+        `SELECT id, merchant_idempotency_hash FROM orders
+          WHERE merchant_id = $1 AND merchant_idempotency_key = $2`,
+        req.merchant.id, merchantIdempotencyKey,
+      );
+      if (existing) {
+        if (existing.merchant_idempotency_hash !== merchantPayloadHash) {
+          return res.status(409).json({ ok: false, error: 'idempotency_conflict' });
+        }
+        const full = await loadOrderWithItems(existing.id, {
+          includeCommission: true, includeTracking: true,
+        });
+        return res.status(200).json({ ok: true, order: full, idempotent_replay: true });
+      }
+    }
     const estimate = estimateCourierRequestFee(fields);
     if (!estimate.deliverable) {
       return res.status(422).json({
@@ -1098,11 +1238,14 @@ ordersRouter.post(
       });
     }
     const now = new Date().toISOString();
-    // Compte Soukly avec ce numéro ? La livraison apparaît dans ses
-    // commandes (suivi en direct existant). Sinon, lien de suivi
-    // sécurisé que le commerce partage au client.
-    const customerId = await findCustomerIdByPhone(fields.client_phone);
+    // B03 : AUCUN rattachement automatique à un compte Soukly sur
+    // le seul numéro saisi par le commerce (numéro erroné ou
+    // réutilisé = commande d'un tiers). Le client suit par le lien
+    // sécurisé partagé par le commerce ; l'association volontaire
+    // depuis une session au téléphone vérifié viendra avec le SMS.
+    const customerId = null;
     const trackingToken = generateTrackingToken();
+    const trackingExpiresAt = trackingExpiryFrom(now);
     const created = await transaction(async (db) => {
       const deliveryCode = await generateDeliveryCode(db);
       const handoverCode = await generateHandoverCode(db);
@@ -1124,12 +1267,14 @@ ordersRouter.post(
             delivery_code, daily_number, handover_code,
             payment_method, commission_pct, commission_cents,
             delivery_distance_km, accepted_at, courier_requested_at,
-            created_at, updated_at, tracking_token)
+            created_at, updated_at, tracking_token, order_source,
+            tracking_expires_at, merchant_idempotency_key,
+            merchant_idempotency_hash)
          VALUES ($24, $1, 'livraison', 'en_preparation', $2, $3, $4,
                  'Canada', $5, $6, $7, $8, $9, $10, $11, $12, $13,
                  $14, $15, $16, 0, 0, 0, 0, 0, $17, $17, 'distance',
                  $18, $19, $20, $21, NULL, NULL, $22, $23, $23,
-                 $23, $23, $25)
+                 $23, $23, $25, 'manual_delivery', $26, $27, $28)
          RETURNING *`,
         req.merchant.id,
         fields.delivery_address,
@@ -1156,6 +1301,9 @@ ordersRouter.post(
         now,
         customerId,
         trackingToken,
+        trackingExpiresAt,
+        merchantIdempotencyKey,
+        merchantPayloadHash,
       );
       const order = result.rows[0];
       await db.run(
@@ -1182,10 +1330,9 @@ ordersRouter.post(
 
 // --- Suivi client par téléphone / lien sécurisé (v29) ---
 //
-// Le commerce entre le numéro du client (obligatoire). Si un compte
-// Soukly existe avec ce numéro, la commande lui est rattachée : elle
-// apparaît dans ses commandes avec le suivi en direct existant.
-// Sinon, le commerce partage le lien /track/<jeton> (page sans
+// Le commerce entre le numéro du client (obligatoire). B03 : la
+// commande n'est JAMAIS rattachée automatiquement à un compte sur
+// ce seul numéro ; le commerce partage le lien /track/<jeton> (page sans
 // compte : statut + position du livreur quand en route, rien
 // d'autre). L'envoi automatique du lien par SMS se branchera dans la
 // phase SMS en dernier (voir notifyTrackingLinkSms).
@@ -1201,16 +1348,24 @@ export function generateTrackingToken() {
   return crypto.randomBytes(24).toString('base64url');
 }
 
-async function findCustomerIdByPhone(phone) {
-  const last10 = phoneLast10(phone);
-  if (!last10) return null;
-  const row = await get(
-    `SELECT id FROM customers
-      WHERE right(regexp_replace(phone, '\\D', '', 'g'), 10) = $1
-      ORDER BY id LIMIT 1`,
-    last10,
-  );
-  return row?.id ?? null;
+/// Expiration du lien de suivi (S04) : 7 jours après création ;
+/// après clôture, le lien meurt 48 h après la fin (voir /track).
+export function trackingExpiryFrom(iso) {
+  return new Date(new Date(iso).getTime() + 7 * 24 * 60 * 60 * 1000)
+    .toISOString();
+}
+
+export function isTrackingExpired(row, now = Date.now()) {
+  if (row.tracking_expires_at &&
+      new Date(row.tracking_expires_at).getTime() < now) {
+    return true;
+  }
+  if ((row.status === 'terminee' || row.status === 'annulee') &&
+      row.updated_at &&
+      new Date(row.updated_at).getTime() + 48 * 60 * 60 * 1000 < now) {
+    return true;
+  }
+  return false;
 }
 
 const TRACKING_STATUS_LABELS = {
@@ -1231,7 +1386,6 @@ export function publicTracking(row) {
     status: row.status,
     status_label: TRACKING_STATUS_LABELS[row.status] || row.status,
     merchant_name: row.merchant_name ?? null,
-    delivery_city: row.city ?? null,
     courier_first_name: row.courier_name
       ? String(row.courier_name).trim().split(/\s+/)[0]
       : null,
@@ -1257,7 +1411,8 @@ ordersRouter.get('/track/:token', rateLimit({ max: 120 }), async (req, res) => {
     return res.status(404).json({ ok: false, error: 'tracking_not_found' });
   }
   const row = await get(
-    `SELECT o.status, o.city, o.total_cents, o.payment_method,
+    `SELECT o.status, o.total_cents, o.payment_method,
+            o.tracking_expires_at, o.updated_at,
             o.delivery_fee_cents, m.name AS merchant_name,
             cr.name AS courier_name,
             cp.lat AS pos_lat, cp.lng AS pos_lng,
@@ -1269,9 +1424,11 @@ ordersRouter.get('/track/:token', rateLimit({ max: 120 }), async (req, res) => {
       WHERE o.tracking_token = $1`,
     token,
   );
-  if (!row) {
+  if (!row || isTrackingExpired(row)) {
     return res.status(404).json({ ok: false, error: 'tracking_not_found' });
   }
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   return res.json({ ok: true, tracking: publicTracking(row) });
 });
 
@@ -1392,23 +1549,17 @@ ordersRouter.post(
         .status(409)
         .json({ ok: false, error: recheck.error || 'courier_already_requested' });
     }
-    // Suivi client : jeton de lien si absent ; rattachement au
-    // compte Soukly du numéro entré si pas déjà de client.
+    // Suivi client : jeton de lien si absent, avec expiration.
+    // B03 : aucun rattachement automatique par numéro saisi.
     await run(
-      'UPDATE orders SET tracking_token = $1 WHERE id = $2 AND tracking_token IS NULL',
+      `UPDATE orders
+          SET tracking_token = COALESCE(tracking_token, $1),
+              tracking_expires_at = COALESCE(tracking_expires_at, $2)
+        WHERE id = $3`,
       generateTrackingToken(),
+      trackingExpiryFrom(now),
       id,
     );
-    if (order.customer_id == null && details) {
-      const customerId = await findCustomerIdByPhone(details.client_phone);
-      if (customerId) {
-        await run(
-          'UPDATE orders SET customer_id = $1 WHERE id = $2 AND customer_id IS NULL',
-          customerId,
-          id,
-        );
-      }
-    }
     const full = await loadOrderWithItems(id, {
       includeCommission: true,
       includeTracking: true,
