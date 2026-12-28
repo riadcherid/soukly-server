@@ -15,6 +15,7 @@ import { imagesRouter, uploadRouter } from './photos.js';
 import { quoteFees } from './fees.js';
 import { rateLimit } from './rate-limit.js';
 import { PRIVACY_HTML } from './privacy.js';
+import { TRACKING_HTML } from './tracking.js';
 import { addressRouter } from './address.js';
 import { reportsRouter } from './reports.js';
 import { statsRouter } from './stats.js';
@@ -80,12 +81,17 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.8.5' });
+  res.json({ ok: true, service: 'soukly-server', version: '0.8.6' });
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).
 app.get('/privacy', (req, res) => {
   res.type('html').send(PRIVACY_HTML);
+});
+
+// Suivi client sans compte (lien partagé par le commerce, v29).
+app.get('/track/:token', (req, res) => {
+  res.type('html').send(TRACKING_HTML);
 });
 
 app.use('/api', catalogRouter);

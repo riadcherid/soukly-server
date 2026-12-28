@@ -804,3 +804,41 @@ ALTER TABLE couriers ADD COLUMN IF NOT EXISTS user_id INTEGER
 CREATE INDEX IF NOT EXISTS idx_customers_user ON customers (user_id);
 CREATE INDEX IF NOT EXISTS idx_merchants_user ON merchants (user_id);
 CREATE INDEX IF NOT EXISTS idx_couriers_user ON couriers (user_id);
+
+-- Demande de livreur par le commerce (v29, demande Riad
+-- 2026-12-28) : le commerce demande un livreur depuis son
+-- téléphone pour une commande acceptée/en préparation/prête ;
+-- la demande est ouverte tant que courier_requested_at est posé
+-- et courier_id est NULL. Le premier livreur qui accepte est
+-- assigné (mise à jour atomique), les autres voient la demande
+-- fermée. L'assignation manuelle admin reste possible.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_requested_at TEXT;
+CREATE INDEX IF NOT EXISTS idx_orders_courier_request
+  ON orders(courier_requested_at) WHERE courier_requested_at IS NOT NULL;
+
+-- Détails de la demande de livreur (v29, précision Riad
+-- 2026-12-28) : le commerce entre lui-même adresse de ramassage
+-- (pickup, préremplie avec son adresse, modifiable), adresse de
+-- livraison, nom/téléphone du client, détails du colis, montant
+-- à encaisser et notes — pour une commande Soukly ou une
+-- commande reçue par téléphone au commerce (demande manuelle,
+-- customer_id NULL, client_name rempli).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_address TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_city TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_postal_code TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_latitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_longitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS package_details TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_name TEXT;
+-- Ligne d'une demande manuelle : pas de produit du catalogue.
+ALTER TABLE order_items ALTER COLUMN product_id DROP NOT NULL;
+
+-- Suivi client sans compte (v29, 2026-12-28) : lien sécurisé que le
+-- commerce partage au client (commande par téléphone). Jeton
+-- aléatoire long, jamais le code de remise ni le téléphone exposés
+-- sur la page de suivi.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_token TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_tracking_token
+  ON orders(tracking_token) WHERE tracking_token IS NOT NULL;

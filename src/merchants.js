@@ -34,7 +34,7 @@ import jwt from 'jsonwebtoken';
 import { all, get, run } from './db.js';
 import { rateLimit } from './rate-limit.js';
 import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
-import { requireAdmin } from './admin.js';
+import { handleDescribePhoto, requireAdmin } from './admin.js';
 import { notifyAccountDecision } from './notifications.js';
 import { isValidEmail, normalizeEmail } from './email.js';
 import { haversineKm, quoteDistanceFee } from './fees.js';
@@ -957,6 +957,18 @@ merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, (req, res) =
     });
   });
 });
+
+// POST /api/merchants/me/ai/describe-photo — proposition IA
+// (nom, description, rayon) depuis la photo du produit, même
+// moteur que l'admin (clé IA des réglages, v29 demande Riad :
+// photo → nom/description/catégorie proposés, modifiables avant
+// enregistrement). Limitée : chaque appel coûte un appel IA.
+merchantsRouter.post(
+  '/merchants/me/ai/describe-photo',
+  requireMerchant,
+  rateLimit({ max: 30 }),
+  handleDescribePhoto,
+);
 
 // GET /api/merchants/me/products — ses produits seulement.
 // Filtre facultatif : ?available=true|false.

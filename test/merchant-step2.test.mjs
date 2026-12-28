@@ -14,6 +14,7 @@ import {
 } from '../src/merchants.js';
 import {
   computeCommissionCents,
+  validateCourierRequest,
   validateMerchantOrderTransition,
   validatePaymentMethod,
 } from '../src/orders.js';
@@ -275,4 +276,168 @@ test('schéma étape 2 : migrations idempotentes présentes', () => {
   ]) {
     assert.ok(schema.includes(fragment), fragment);
   }
+});
+
+// v29 : demande de livreur par le commerce depuis son téléphone.
+test('demande de livreur : cas valides et refus', () => {
+  const base = {
+    mode: 'livraison',
+    status: 'en_preparation',
+    courier_id: null,
+    courier_requested_at: null,
+  };
+  assert.equal(validateCourierRequest(base).ok, true);
+  assert.equal(
+    validateCourierRequest({ ...base, status: 'prete' }).ok,
+    true,
+  );
+  // Pas encore acceptée par le commerce.
+  assert.equal(
+    validateCourierRequest({ ...base, status: 'recue' }).error,
+    'order_not_accepted',
+  );
+  // Cueillette : pas de livreur.
+  assert.equal(
+    validateCourierRequest({ ...base, mode: 'cueillette' }).error,
+    'not_a_delivery',
+  );
+  // Déjà assignée (admin ou premier livreur) : demande fermée.
+  assert.equal(
+    validateCourierRequest({ ...base, courier_id: 7 }).error,
+    'courier_already_assigned',
+  );
+  // Double demande interdite.
+  assert.equal(
+    validateCourierRequest({
+      ...base,
+      courier_requested_at: '2026-12-28T15:00:00Z',
+    }).error,
+    'courier_already_requested',
+  );
+  // Commande fermée.
+  assert.equal(
+    validateCourierRequest({ ...base, status: 'annulee' }).error,
+    'order_closed',
+  );
+  assert.equal(
+    validateCourierRequest({ ...base, status: 'en_livraison' }).error,
+    'order_not_accepted',
+  );
+});
+
+// v29 : détails de la demande de livreur (pickup/delivery/client/
+// colis/montant/paiement) + estimation des frais.
+test('détails demande de livreur : validation et estimation', async () => {
+  const { validateCourierRequestDetails, estimateCourierRequestFee } =
+    await import('../src/orders.js');
+  const body = {
+    pickup_address: '567 boul. des Laurentides',
+    pickup_city: 'Laval',
+    pickup_postal_code: 'H7G 2V5',
+    pickup_latitude: 45.58,
+    pickup_longitude: -73.68,
+    delivery_address: '100 rue Test',
+    delivery_city: 'Montréal',
+    delivery_postal_code: 'H4L 1A1',
+    delivery_latitude: 45.52,
+    delivery_longitude: -73.7,
+    client_name: 'Client Test',
+    client_phone: '5145550100',
+    package_details: '2 pizzas, 1 boisson',
+    amount_cents: 2500,
+    payment_method: 'debit',
+    notes: 'Sonner deux fois',
+  };
+  const { error, fields } = validateCourierRequestDetails(body);
+  assert.equal(error, undefined);
+  assert.equal(fields.amount_cents, 2500);
+  assert.equal(fields.payment_method, 'debit');
+  const estimate = estimateCourierRequestFee(fields);
+  assert.equal(estimate.deliverable, true);
+  assert.ok(estimate.delivery_fee_cents >= 299);
+  assert.ok(estimate.distance_km > 0);
+
+  assert.equal(
+    validateCourierRequestDetails({ ...body, pickup_address: '' }).error,
+    'pickup_address_required',
+  );
+  assert.equal(
+    validateCourierRequestDetails({ ...body, delivery_address: '' }).error,
+    'delivery_address_required',
+  );
+  assert.equal(
+    validateCourierRequestDetails({ ...body, client_phone: '' }).error,
+    'client_phone_required',
+  );
+  assert.equal(
+    validateCourierRequestDetails({ ...body, amount_cents: -1 }).error,
+    'amount_invalid',
+  );
+  assert.equal(
+    validateCourierRequestDetails({ ...body, payment_method: 'carte' })
+      .error,
+    'payment_method_invalid',
+  );
+  // Sans coordonnées : grille par code postal.
+  const noCoords = validateCourierRequestDetails({
+    ...body,
+    pickup_latitude: null,
+    pickup_longitude: null,
+    delivery_latitude: null,
+    delivery_longitude: null,
+  }).fields;
+  assert.equal(estimateCourierRequestFee(noCoords).delivery_fee_cents, 299);
+});
+
+// --- Suivi client par téléphone / lien sécurisé (v29) ---
+
+test('phoneLast10 : formats variés du même numéro se rejoignent', async () => {
+  const { phoneLast10 } = await import('../src/orders.js');
+  assert.equal(phoneLast10('+1 514 555 0100'), '5145550100');
+  assert.equal(phoneLast10('514-555-0100'), '5145550100');
+  assert.equal(phoneLast10('(514) 555.0100'), '5145550100');
+  assert.equal(phoneLast10('15145550100'), '5145550100');
+  assert.equal(phoneLast10('555-0100'), null);
+  assert.equal(phoneLast10(''), null);
+  assert.equal(phoneLast10(null), null);
+});
+
+test('publicTracking : minimal, position seulement en route, aucun secret', async () => {
+  const { publicTracking, generateTrackingToken } = await import(
+    '../src/orders.js'
+  );
+  const base = {
+    status: 'en_preparation',
+    city: 'Laval',
+    total_cents: 4200,
+    payment_method: 'cash',
+    delivery_fee_cents: 499,
+    merchant_name: 'Marché Test',
+    courier_name: 'Karim B.',
+    pos_lat: 45.6,
+    pos_lng: -73.7,
+    pos_updated_at: '2026-12-28T15:00:00Z',
+    // Ne doivent jamais sortir :
+    handover_code: '1234',
+    delivery_code: '654321',
+    phone: '5145550100',
+    address: '123 rue Secrète',
+    tracking_token: 'secret',
+  };
+  const prep = publicTracking(base);
+  assert.equal(prep.courier_position, null);
+  assert.equal(prep.courier_first_name, 'Karim');
+  const json = JSON.stringify(prep);
+  for (const secret of ['1234', '654321', '5145550100', 'Secrète', 'secret']) {
+    assert.ok(!json.includes(secret), `fuite: ${secret}`);
+  }
+  const route = publicTracking({ ...base, status: 'en_livraison' });
+  assert.deepEqual(route.courier_position, {
+    lat: 45.6,
+    lng: -73.7,
+    updated_at: '2026-12-28T15:00:00Z',
+  });
+  assert.equal(route.status_label, 'Le livreur est en route');
+  assert.ok(generateTrackingToken().length >= 30);
+  assert.notEqual(generateTrackingToken(), generateTrackingToken());
 });

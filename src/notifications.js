@@ -372,6 +372,17 @@ async function tokensForOwner(ownerType, ownerId) {
   return rows;
 }
 
+/// Jetons de tous les livreurs approuvés (demande de livreur
+/// d'un commerce, v29) : la demande part aux livreurs disponibles.
+async function tokensForApprovedCouriers() {
+  return all(
+    `SELECT dt.token, dt.sound FROM device_tokens dt
+     JOIN couriers c ON c.id = dt.owner_id
+     WHERE dt.owner_type = 'courier'
+       AND (c.status IS NULL OR c.status = 'approuve')`,
+  );
+}
+
 async function tokensForAdmins() {
   const rows = await all(
     "SELECT token, sound FROM device_tokens WHERE owner_type = 'admin'",
@@ -488,6 +499,19 @@ export function orderStatusBody(status, order) {
   return msg.body(deliveryCodeLabel(order));
 }
 
+/// Texte commerce quand le livreur démarre / termine la livraison
+/// (v29 : le commerce suit sa commande jusqu'au bout, en plus de
+/// la nouvelle commande et de l'annulation).
+export function merchantDeliveryBody(status, order) {
+  if (status === 'en_livraison') {
+    return `Le livreur a démarré la livraison de la commande${deliveryCodeLabel(order)}.`;
+  }
+  if (status === 'terminee') {
+    return `La commande${deliveryCodeLabel(order)} a été livrée au client.`;
+  }
+  return null;
+}
+
 /// Texte « Commande déposée » (client).
 export function dropoffClientBody(order) {
   return `Le livreur a déposé votre commande${deliveryCodeLabel(order)} devant votre porte (photo dans Mes commandes).`;
@@ -525,6 +549,75 @@ export async function notifyNewOrder(order) {
     attempted: adminResult.attempted + merchantResult.attempted,
     sent: adminResult.sent + merchantResult.sent,
   };
+}
+
+/// Demande de livreur d'un commerce (v29) → tous les livreurs
+/// approuvés + l'admin. Le premier qui accepte dans l'app est
+/// assigné ; les autres voient la demande fermée.
+export async function notifyCourierRequest(order) {
+  const merchant = order.merchant_name
+    ? ` chez ${order.merchant_name}`
+    : '';
+  const body =
+    `Un commerce demande un livreur${merchant} ` +
+    `pour la commande${deliveryCodeLabel(order)}. ` +
+    `Ouvrez Soukly pour accepter.`;
+  const results = { attempted: 0, sent: 0 };
+  const add = (r) => {
+    results.attempted += r.attempted;
+    results.sent += r.sent;
+  };
+  try {
+    const tokens = await tokensForApprovedCouriers();
+    add(
+      await sendToTokens(tokens, {
+        title: 'Demande de livreur',
+        body,
+        data: { type: 'courier_request', order_id: String(order.id), role: 'courier' },
+      }),
+    );
+  } catch (err) {
+    console.error('[fcm] notifyCourierRequest livreurs :', err.message);
+  }
+  add(
+    await notifyAdmins({
+      title: 'Demande de livreur',
+      body,
+      data: { type: 'courier_request', order_id: String(order.id), role: 'admin' },
+    }),
+  );
+  return results;
+}
+
+/// Demande acceptée → le commerce (avec le nom du livreur) et
+/// l'admin. Ne lève jamais.
+export async function notifyCourierRequestAccepted(order, courierName) {
+  const who = courierName ? ` par ${courierName}` : '';
+  const body =
+    `Votre demande de livreur pour la commande` +
+    `${deliveryCodeLabel(order)} a été acceptée${who}.`;
+  const results = { attempted: 0, sent: 0 };
+  const add = (r) => {
+    results.attempted += r.attempted;
+    results.sent += r.sent;
+  };
+  if (order.merchant_id != null) {
+    add(
+      await notifyMerchant(order.merchant_id, {
+        title: 'Livreur assigné',
+        body,
+        data: { type: 'order', order_id: String(order.id), role: 'merchant' },
+      }),
+    );
+  }
+  add(
+    await notifyAdmins({
+      title: 'Livreur assigné',
+      body,
+      data: { type: 'order', order_id: String(order.id), role: 'admin' },
+    }),
+  );
+  return results;
 }
 
 /// Commande assignée → le livreur.
@@ -578,6 +671,22 @@ export async function notifyOrderStatusChange(order, status) {
       data: { type: 'order', order_id: String(order.id), role: 'client' },
     }));
   }
+  // Départ et fin de livraison : prévenir aussi le commerce
+  // (v29, demande Riad 2026-12-28 : le commerce doit savoir quand
+  // le livreur démarre et quand la commande est livrée).
+  if (
+    (status === 'en_livraison' || status === 'terminee') &&
+    order.merchant_id != null
+  ) {
+    add(await notifyMerchant(order.merchant_id, {
+      title:
+        status === 'en_livraison'
+          ? 'Livraison commencée'
+          : 'Commande livrée',
+      body: merchantDeliveryBody(status, order),
+      data: { type: 'order', order_id: String(order.id), role: 'merchant' },
+    }));
+  }
   // Annulation : prévenir aussi le commerce et le livreur assigné
   // (demande Riad 2026-12-27, notifications commerce/client/livreur).
   if (status === 'annulee') {
@@ -613,8 +722,9 @@ export async function notifyAccountDecision(role, accountId, status) {
     : notifyCourier(accountId, payload);
 }
 
-/// Photo de dépôt → le client ET l'admin (le livreur a déposé la
-/// commande devant la porte, la photo est la preuve).
+/// Photo de dépôt → le client, l'admin ET le commerce (le livreur
+/// a déposé la commande devant la porte, la photo est la preuve ;
+/// pour le commerce c'est la fin de livraison, v29).
 export async function notifyDropoff(order) {
   const results = { attempted: 0, sent: 0 };
   if (order.customer_id != null) {
@@ -641,6 +751,19 @@ export async function notifyDropoff(order) {
   });
   results.attempted += a.attempted;
   results.sent += a.sent;
+  if (order.merchant_id != null) {
+    const m = await notifyMerchant(order.merchant_id, {
+      title: 'Commande livrée',
+      body: merchantDeliveryBody('terminee', order),
+      data: {
+        type: 'order',
+        order_id: String(order.id),
+        role: 'merchant',
+      },
+    });
+    results.attempted += m.attempted;
+    results.sent += m.sent;
+  }
   return results;
 }
 
@@ -828,3 +951,14 @@ notificationsRouter.get(
     return res.json({ ok: true, fcm: fcmStatus(), tokens });
   },
 );
+
+
+/// Point d'accroche SMS (v29) : quand un livreur prend en charge
+/// une commande, le client pourra recevoir son lien de suivi par
+/// SMS. AUCUN envoi pour l'instant — le SMS se branche en tout
+/// dernier, avant le lancement (décision Riad). Ne jamais simuler
+/// un envoi : retourner honnêtement sms_not_configured.
+export async function notifyTrackingLinkSms(order) {
+  void order;
+  return { sent: false, reason: 'sms_not_configured' };
+}

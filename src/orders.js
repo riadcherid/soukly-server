@@ -14,11 +14,13 @@ import { sendOrderReceipt } from './email.js';
 import { photoUrl } from './photos.js';
 import {
   notifyCourierAssigned,
+  notifyCourierRequest,
   notifyNewOrder,
   notifyOrderStatusChange,
 } from './notifications.js';
 import { isMerchantProfileComplete, requireMerchant } from './merchants.js';
 import { normalizeCountry } from './address.js';
+import { rateLimit } from './rate-limit.js';
 
 const ORDER_STATUSES = ['recue', 'en_preparation', 'prete', 'en_livraison', 'terminee', 'annulee'];
 const ITEM_STATUSES = ['a_collecter', 'collecte', 'manquant'];
@@ -262,7 +264,7 @@ function publicItem(row) {
 function publicOrder(
   row,
   items,
-  { includeHandoverCode = false, includeCommission = false } = {},
+  { includeHandoverCode = false, includeCommission = false, includeTracking = false } = {},
 ) {
   return {
     id: row.id,
@@ -280,7 +282,7 @@ function publicOrder(
     delivery_distance_km:
       row.delivery_distance_km == null ? null : Number(row.delivery_distance_km),
     customer_id: row.customer_id,
-    customer_name: row.customer_name ?? null,
+    customer_name: row.customer_name ?? row.client_name ?? null,
     customer_email: row.customer_email ?? null,
     mode: row.mode,
     status: row.status,
@@ -302,10 +304,29 @@ function publicOrder(
     receipt_email_sent_at: row.receipt_email_sent_at ?? null,
     delivery_code: row.delivery_code ?? null,
     handover_code: includeHandoverCode ? (row.handover_code ?? null) : undefined,
+    // Lien de suivi client : seulement pour le commerce (qui le
+    // partage) et l'admin — jamais livreur ni liste publique.
+    tracking_path: includeTracking && row.tracking_token
+      ? `/track/${row.tracking_token}`
+      : undefined,
     daily_number: row.daily_number ?? null,
     delivery_zone: row.delivery_zone,
     courier_id: row.courier_id ?? null,
     courier_name: row.courier_name ?? null,
+    courier_requested_at: row.courier_requested_at ?? null,
+    pickup_address: row.pickup_address ?? null,
+    pickup_city: row.pickup_city ?? null,
+    pickup_postal_code: row.pickup_postal_code ?? null,
+    pickup_latitude:
+      row.pickup_latitude == null ? null : Number(row.pickup_latitude),
+    pickup_longitude:
+      row.pickup_longitude == null ? null : Number(row.pickup_longitude),
+    delivery_latitude:
+      row.delivery_latitude == null ? null : Number(row.delivery_latitude),
+    delivery_longitude:
+      row.delivery_longitude == null ? null : Number(row.delivery_longitude),
+    package_details: row.package_details ?? null,
+    client_name: row.client_name ?? null,
     dropoff_photo_url: photoUrl(row.dropoff_photo_key),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -829,6 +850,7 @@ ordersRouter.get('/merchants/me/orders', requireMerchant, async (req, res) => {
       );
   const out = await serializeOrdersWithItems(orders, {
     includeCommission: true,
+    includeTracking: true,
   });
   return res.json({ ok: true, orders: out });
 });
@@ -888,6 +910,503 @@ ordersRouter.patch(
     const full = await loadOrderWithItems(id, { includeCommission: true });
     notifyOrderStatusChange(full, check.status).catch((err) =>
       console.error('[fcm] notifyOrderStatusChange :', err.message),
+    );
+    return res.json({ ok: true, order: full });
+  },
+);
+
+/// Validation pure d'une demande de livreur par le commerce
+/// (v29) : commande de livraison acceptée (en préparation ou
+/// prête), sans livreur assigné, pas déjà demandée. Renvoie
+/// { ok: true } ou { error }.
+export function validateCourierRequest(order) {
+  if (!order) return { error: 'order_not_found' };
+  if (order.mode !== 'livraison') return { error: 'not_a_delivery' };
+  if (order.status === 'terminee' || order.status === 'annulee') {
+    return { error: 'order_closed' };
+  }
+  if (order.status !== 'en_preparation' && order.status !== 'prete') {
+    return { error: 'order_not_accepted' };
+  }
+  if (order.courier_id != null) return { error: 'courier_already_assigned' };
+  if (order.courier_requested_at) {
+    return { error: 'courier_already_requested' };
+  }
+  return { ok: true };
+}
+
+/// Validation pure des détails d'une demande de livreur (v29,
+/// précision Riad : le commerce entre tout lui-même depuis son
+/// téléphone — pickup, delivery, client, colis, montant à
+/// encaisser, paiement, notes). Renvoie { error } ou { fields }.
+export function validateCourierRequestDetails(body) {
+  const text = (key, max) => String(body?.[key] || '').trim().slice(0, max);
+  const fields = {
+    pickup_address: text('pickup_address', 300),
+    pickup_city: text('pickup_city', 120),
+    pickup_postal_code: text('pickup_postal_code', 10).toUpperCase(),
+    delivery_address: text('delivery_address', 300),
+    delivery_city: text('delivery_city', 120),
+    delivery_postal_code: text('delivery_postal_code', 10).toUpperCase(),
+    client_name: text('client_name', 160),
+    client_phone: text('client_phone', 40),
+    package_details: text('package_details', 1000),
+    notes: text('notes', 1000),
+  };
+  if (!fields.pickup_address || !fields.pickup_city) {
+    return { error: 'pickup_address_required' };
+  }
+  if (!fields.delivery_address || !fields.delivery_city) {
+    return { error: 'delivery_address_required' };
+  }
+  if (!fields.client_name) return { error: 'client_name_required' };
+  // Numéro du client obligatoire (suivi par téléphone / lien).
+  const phoneDigits = fields.client_phone.replace(/\D/g, '');
+  if (!fields.client_phone) return { error: 'client_phone_required' };
+  if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+    return { error: 'client_phone_invalid' };
+  }
+  if (!fields.package_details) return { error: 'package_details_required' };
+  const postalRe = /^[A-Z]\d[A-Z][ ]?\d[A-Z]\d$/;
+  if (
+    fields.pickup_postal_code &&
+    !postalRe.test(fields.pickup_postal_code)
+  ) {
+    return { error: 'pickup_postal_invalid' };
+  }
+  if (
+    fields.delivery_postal_code &&
+    !postalRe.test(fields.delivery_postal_code)
+  ) {
+    return { error: 'delivery_postal_invalid' };
+  }
+  const amount = body?.amount_cents;
+  if (
+    typeof amount === 'boolean' ||
+    amount == null ||
+    !Number.isInteger(Number(amount)) ||
+    Number(amount) < 0 ||
+    Number(amount) > 10000000
+  ) {
+    return { error: 'amount_invalid' };
+  }
+  fields.amount_cents = Number(amount);
+  const payment = validatePaymentMethod(body);
+  if (payment.error) return { error: payment.error };
+  fields.payment_method = payment.payment_method;
+  const coord = (key, min, max) => {
+    const raw = body?.[key];
+    if (raw == null || raw === '') return null;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= min && value <= max
+      ? value
+      : undefined;
+  };
+  fields.pickup_latitude = coord('pickup_latitude', -90, 90);
+  fields.pickup_longitude = coord('pickup_longitude', -180, 180);
+  fields.delivery_latitude = coord('delivery_latitude', -90, 90);
+  fields.delivery_longitude = coord('delivery_longitude', -180, 180);
+  if (
+    fields.pickup_latitude === undefined ||
+    fields.pickup_longitude === undefined ||
+    fields.delivery_latitude === undefined ||
+    fields.delivery_longitude === undefined
+  ) {
+    return { error: 'position_invalid' };
+  }
+  return { fields };
+}
+
+/// Estimation des frais de livraison d'une demande (grille
+/// provisoire par distance si les deux positions sont connues,
+/// sinon grille par code postal de livraison). Renvoie
+/// { deliverable, distance_km, delivery_fee_cents }.
+export function estimateCourierRequestFee(fields) {
+  if (
+    fields.pickup_latitude != null &&
+    fields.pickup_longitude != null &&
+    fields.delivery_latitude != null &&
+    fields.delivery_longitude != null
+  ) {
+    const distanceKm = haversineKm(
+      fields.pickup_latitude,
+      fields.pickup_longitude,
+      fields.delivery_latitude,
+      fields.delivery_longitude,
+    );
+    return quoteDistanceFee(distanceKm);
+  }
+  const fees = quoteFees({
+    postal_code: fields.delivery_postal_code,
+    mode: 'livraison',
+  });
+  return {
+    deliverable: fees.delivery_fee_cents != null,
+    distance_km: null,
+    delivery_fee_cents: fees.delivery_fee_cents,
+  };
+}
+
+// POST /api/merchants/me/courier-requests/quote — estimation des
+// frais avant l'envoi de la demande (même grille provisoire).
+ordersRouter.post(
+  '/merchants/me/courier-requests/quote',
+  requireMerchant,
+  async (req, res) => {
+    const { error, fields } = validateCourierRequestDetails({
+      // Le devis n'exige que les adresses : valeurs neutres pour
+      // le reste de la validation commune.
+      client_name: 'devis',
+      client_phone: '5145550100',
+      package_details: 'devis',
+      amount_cents: 0,
+      payment_method: 'cash',
+      ...req.body,
+    });
+    if (error) return res.status(400).json({ ok: false, error });
+    return res.json({ ok: true, ...estimateCourierRequestFee(fields) });
+  },
+);
+
+// POST /api/merchants/me/courier-requests — demande MANUELLE de
+// livreur pour une commande reçue par téléphone au commerce
+// (v29) : le commerce entre pickup, delivery, client, colis,
+// montant à encaisser, paiement et notes depuis son téléphone.
+// Crée la commande (statut en_preparation, demande ouverte) et
+// diffuse aux livreurs approuvés + admin, comme une commande
+// Soukly. Pas de commission Soukly : ce n'est pas une vente de
+// l'app, le montant à encaisser est celui du commerce.
+ordersRouter.post(
+  '/merchants/me/courier-requests',
+  requireMerchant,
+  async (req, res) => {
+    const { error, fields } = validateCourierRequestDetails(req.body);
+    if (error) return res.status(400).json({ ok: false, error });
+    const estimate = estimateCourierRequestFee(fields);
+    if (!estimate.deliverable) {
+      return res.status(422).json({
+        ok: false,
+        error: 'delivery_unavailable',
+        distance_km: estimate.distance_km,
+      });
+    }
+    const now = new Date().toISOString();
+    // Compte Soukly avec ce numéro ? La livraison apparaît dans ses
+    // commandes (suivi en direct existant). Sinon, lien de suivi
+    // sécurisé que le commerce partage au client.
+    const customerId = await findCustomerIdByPhone(fields.client_phone);
+    const trackingToken = generateTrackingToken();
+    const created = await transaction(async (db) => {
+      const deliveryCode = await generateDeliveryCode(db);
+      const handoverCode = await generateHandoverCode(db);
+      const daily = await db.get(
+        `SELECT COALESCE(MAX(daily_number), 0) + 1 AS next_number FROM orders
+          WHERE (created_at::timestamptz AT TIME ZONE 'America/Toronto')::date
+            = (NOW() AT TIME ZONE 'America/Toronto')::date`,
+      );
+      const result = await db.run(
+        `INSERT INTO orders
+           (customer_id, merchant_id, mode, status, address, city,
+            postal_code, country, phone, note, client_name,
+            pickup_address, pickup_city, pickup_postal_code,
+            pickup_latitude, pickup_longitude,
+            delivery_latitude, delivery_longitude, package_details,
+            delivery_fee_cents, service_fee_cents, tip_cents,
+            tps_cents, tvq_cents, deposit_cents,
+            estimated_total_cents, total_cents, delivery_zone,
+            delivery_code, daily_number, handover_code,
+            payment_method, commission_pct, commission_cents,
+            delivery_distance_km, accepted_at, courier_requested_at,
+            created_at, updated_at, tracking_token)
+         VALUES ($24, $1, 'livraison', 'en_preparation', $2, $3, $4,
+                 'Canada', $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                 $14, $15, $16, 0, 0, 0, 0, 0, $17, $17, 'distance',
+                 $18, $19, $20, $21, NULL, NULL, $22, $23, $23,
+                 $23, $23, $25)
+         RETURNING *`,
+        req.merchant.id,
+        fields.delivery_address,
+        fields.delivery_city,
+        fields.delivery_postal_code || null,
+        fields.client_phone,
+        fields.notes || null,
+        fields.client_name,
+        fields.pickup_address,
+        fields.pickup_city,
+        fields.pickup_postal_code || null,
+        fields.pickup_latitude,
+        fields.pickup_longitude,
+        fields.delivery_latitude,
+        fields.delivery_longitude,
+        fields.package_details,
+        estimate.delivery_fee_cents,
+        fields.amount_cents,
+        deliveryCode,
+        daily?.next_number ?? 1,
+        handoverCode,
+        fields.payment_method,
+        estimate.distance_km,
+        now,
+        customerId,
+        trackingToken,
+      );
+      const order = result.rows[0];
+      await db.run(
+        `INSERT INTO order_items
+           (order_id, product_id, product_name, quantity,
+            unit_price_cents, line_total_cents, status)
+         VALUES ($1, NULL, $2, 1, $3, $3, 'a_collecter')`,
+        order.id,
+        fields.package_details.slice(0, 200),
+        fields.amount_cents,
+      );
+      return order;
+    });
+    const full = await loadOrderWithItems(created.id, {
+      includeCommission: true,
+      includeTracking: true,
+    });
+    notifyCourierRequest(full).catch((err) =>
+      console.error('[fcm] notifyCourierRequest :', err.message),
+    );
+    return res.status(201).json({ ok: true, order: full });
+  },
+);
+
+// --- Suivi client par téléphone / lien sécurisé (v29) ---
+//
+// Le commerce entre le numéro du client (obligatoire). Si un compte
+// Soukly existe avec ce numéro, la commande lui est rattachée : elle
+// apparaît dans ses commandes avec le suivi en direct existant.
+// Sinon, le commerce partage le lien /track/<jeton> (page sans
+// compte : statut + position du livreur quand en route, rien
+// d'autre). L'envoi automatique du lien par SMS se branchera dans la
+// phase SMS en dernier (voir notifyTrackingLinkSms).
+
+/// 10 derniers chiffres d'un numéro (comparaison +1 / formats
+/// variés : « +1 514 555 0100 » == « 5145550100 »).
+export function phoneLast10(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : null;
+}
+
+export function generateTrackingToken() {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
+async function findCustomerIdByPhone(phone) {
+  const last10 = phoneLast10(phone);
+  if (!last10) return null;
+  const row = await get(
+    `SELECT id FROM customers
+      WHERE right(regexp_replace(phone, '\\D', '', 'g'), 10) = $1
+      ORDER BY id LIMIT 1`,
+    last10,
+  );
+  return row?.id ?? null;
+}
+
+const TRACKING_STATUS_LABELS = {
+  recue: 'Commande reçue',
+  en_preparation: 'En préparation',
+  prete: 'Prête, en attente du livreur',
+  en_livraison: 'Le livreur est en route',
+  terminee: 'Livrée',
+  annulee: 'Annulée',
+};
+
+/// Payload public de suivi : minimal, aucun code, aucun téléphone,
+/// aucune adresse complète. Position seulement quand le livreur est
+/// en route (en_livraison), comme le suivi dans l'appli.
+export function publicTracking(row) {
+  const enRoute = row.status === 'en_livraison';
+  return {
+    status: row.status,
+    status_label: TRACKING_STATUS_LABELS[row.status] || row.status,
+    merchant_name: row.merchant_name ?? null,
+    delivery_city: row.city ?? null,
+    courier_first_name: row.courier_name
+      ? String(row.courier_name).trim().split(/\s+/)[0]
+      : null,
+    courier_position:
+      enRoute && row.pos_lat != null && row.pos_lng != null
+        ? {
+            lat: Number(row.pos_lat),
+            lng: Number(row.pos_lng),
+            updated_at: row.pos_updated_at ?? null,
+          }
+        : null,
+    amount_cents: row.total_cents ?? null,
+    payment_method: row.payment_method ?? null,
+    delivery_fee_cents: row.delivery_fee_cents ?? null,
+  };
+}
+
+// GET /api/track/:token — suivi sans compte (lien partagé par le
+// commerce). Jeton long aléatoire, réponse minimale, rate limit.
+ordersRouter.get('/track/:token', rateLimit({ max: 120 }), async (req, res) => {
+  const token = String(req.params.token || '');
+  if (token.length < 20 || token.length > 100) {
+    return res.status(404).json({ ok: false, error: 'tracking_not_found' });
+  }
+  const row = await get(
+    `SELECT o.status, o.city, o.total_cents, o.payment_method,
+            o.delivery_fee_cents, m.name AS merchant_name,
+            cr.name AS courier_name,
+            cp.lat AS pos_lat, cp.lng AS pos_lng,
+            cp.updated_at AS pos_updated_at
+       FROM orders o
+       LEFT JOIN merchants m ON m.id = o.merchant_id
+       LEFT JOIN couriers cr ON cr.id = o.courier_id
+       LEFT JOIN courier_positions cp ON cp.order_id = o.id
+      WHERE o.tracking_token = $1`,
+    token,
+  );
+  if (!row) {
+    return res.status(404).json({ ok: false, error: 'tracking_not_found' });
+  }
+  return res.json({ ok: true, tracking: publicTracking(row) });
+});
+
+// POST /api/merchants/me/orders/:id/request-courier — le commerce
+// demande un livreur depuis son téléphone (v29, demande Riad).
+// Mise à jour atomique : une seule demande ouverte par commande,
+// même en double tap / requêtes concurrentes. La demande part
+// aux livreurs approuvés (push) et à l'admin ; le premier livreur
+// qui accepte est assigné (voir courier.js).
+ordersRouter.post(
+  '/merchants/me/orders/:id/request-courier',
+  requireMerchant,
+  async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(404).json({ ok: false, error: 'order_not_found' });
+    }
+    const order = await get(
+      'SELECT * FROM orders WHERE id = $1 AND merchant_id = $2',
+      id,
+      req.merchant.id,
+    );
+    if (!order) {
+      return res.status(404).json({ ok: false, error: 'order_not_found' });
+    }
+    const check = validateCourierRequest(order);
+    if (check.error) {
+      const statusCode = check.error === 'not_a_delivery' ? 400 : 409;
+      return res.status(statusCode).json({ ok: false, error: check.error });
+    }
+    // Détails entrés par le commerce (formulaire prérempli
+    // pickup = commerce, delivery = client, modifiable). Corps
+    // vide = ancien comportement, pickup = adresse du commerce.
+    let details = null;
+    let estimate = null;
+    if (req.body && Object.keys(req.body).length > 0) {
+      const validated = validateCourierRequestDetails(req.body);
+      if (validated.error) {
+        return res.status(400).json({ ok: false, error: validated.error });
+      }
+      details = validated.fields;
+      estimate = estimateCourierRequestFee(details);
+      if (!estimate.deliverable) {
+        return res.status(422).json({
+          ok: false,
+          error: 'delivery_unavailable',
+          distance_km: estimate.distance_km,
+        });
+      }
+    }
+    const now = new Date().toISOString();
+    const result = details
+      ? await run(
+          `UPDATE orders
+           SET courier_requested_at = $1, updated_at = $1,
+               pickup_address = $4, pickup_city = $5,
+               pickup_postal_code = $6, pickup_latitude = $7,
+               pickup_longitude = $8, address = $9, city = $10,
+               postal_code = $11, delivery_latitude = $12,
+               delivery_longitude = $13, client_name = $14,
+               phone = $15, package_details = $16,
+               total_cents = $17, estimated_total_cents = $17,
+               payment_method = $18, note = $19,
+               delivery_fee_cents = $20, delivery_distance_km = $21
+           WHERE id = $2 AND merchant_id = $3
+             AND courier_id IS NULL AND courier_requested_at IS NULL
+             AND status IN ('en_preparation', 'prete')
+           RETURNING *`,
+          now,
+          id,
+          req.merchant.id,
+          details.pickup_address,
+          details.pickup_city,
+          details.pickup_postal_code || null,
+          details.pickup_latitude,
+          details.pickup_longitude,
+          details.delivery_address,
+          details.delivery_city,
+          details.delivery_postal_code || null,
+          details.delivery_latitude,
+          details.delivery_longitude,
+          details.client_name,
+          details.client_phone,
+          details.package_details,
+          details.amount_cents,
+          details.payment_method,
+          details.notes || null,
+          estimate.delivery_fee_cents,
+          estimate.distance_km,
+        )
+      : await run(
+          `UPDATE orders
+           SET courier_requested_at = $1, updated_at = $1,
+               pickup_address = COALESCE(pickup_address, $4),
+               pickup_city = COALESCE(pickup_city, $5),
+               pickup_postal_code = COALESCE(pickup_postal_code, $6),
+               pickup_latitude = COALESCE(pickup_latitude, $7),
+               pickup_longitude = COALESCE(pickup_longitude, $8)
+           WHERE id = $2 AND merchant_id = $3
+             AND courier_id IS NULL AND courier_requested_at IS NULL
+             AND status IN ('en_preparation', 'prete')
+           RETURNING *`,
+          now,
+          id,
+          req.merchant.id,
+          req.merchant.address || null,
+          req.merchant.city || null,
+          req.merchant.postal_code || null,
+          req.merchant.latitude ?? null,
+          req.merchant.longitude ?? null,
+        );
+    if (result.rows.length === 0) {
+      // Course perdue : relire pour dire la vraie raison.
+      const fresh = await get('SELECT * FROM orders WHERE id = $1', id);
+      const recheck = validateCourierRequest(fresh);
+      return res
+        .status(409)
+        .json({ ok: false, error: recheck.error || 'courier_already_requested' });
+    }
+    // Suivi client : jeton de lien si absent ; rattachement au
+    // compte Soukly du numéro entré si pas déjà de client.
+    await run(
+      'UPDATE orders SET tracking_token = $1 WHERE id = $2 AND tracking_token IS NULL',
+      generateTrackingToken(),
+      id,
+    );
+    if (order.customer_id == null && details) {
+      const customerId = await findCustomerIdByPhone(details.client_phone);
+      if (customerId) {
+        await run(
+          'UPDATE orders SET customer_id = $1 WHERE id = $2 AND customer_id IS NULL',
+          customerId,
+          id,
+        );
+      }
+    }
+    const full = await loadOrderWithItems(id, {
+      includeCommission: true,
+      includeTracking: true,
+    });
+    notifyCourierRequest(full).catch((err) =>
+      console.error('[fcm] notifyCourierRequest :', err.message),
     );
     return res.json({ ok: true, order: full });
   },

@@ -29,7 +29,9 @@ import {
   validateUploadedPhoto,
 } from './photos.js';
 import {
+  notifyCourierRequestAccepted,
   notifyDropoff,
+  notifyTrackingLinkSms,
   notifyOrderStatusChange,
 } from './notifications.js';
 import {
@@ -202,6 +204,79 @@ courierRouter.get('/courier/deliveries', requireCourier, async (req, res) => {
   const orders = await serializeOrdersWithItems(rows);
   return res.json({ ok: true, orders });
 });
+
+// GET /api/courier/requests — demandes de livreur ouvertes des
+// commerces (v29) : commandes de livraison acceptées/en
+// préparation/prêtes, demande posée, aucun livreur assigné. Sans
+// code de remise ni commission (défauts du sérialiseur). Une
+// demande acceptée par un autre livreur disparaît de la liste.
+courierRouter.get('/courier/requests', requireCourier, async (req, res) => {
+  const rows = await all(
+    `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
+            cr.username AS courier_name, m.name AS merchant_name
+     FROM orders o
+     LEFT JOIN customers c ON c.id = o.customer_id
+     LEFT JOIN couriers cr ON cr.id = o.courier_id
+     LEFT JOIN merchants m ON m.id = o.merchant_id
+     WHERE o.courier_requested_at IS NOT NULL
+       AND o.courier_id IS NULL
+       AND o.mode = 'livraison'
+       AND o.status IN ('en_preparation', 'prete')
+     ORDER BY o.courier_requested_at, o.id`,
+  );
+  const orders = await serializeOrdersWithItems(rows);
+  return res.json({ ok: true, orders });
+});
+
+// POST /api/courier/requests/{id}/accept — accepter une demande
+// de livreur : le PREMIER livreur qui accepte est assigné.
+// Mise à jour atomique conditionnée à courier_id IS NULL : deux
+// acceptations concurrentes = une seule gagne, l'autre reçoit
+// 409 request_closed (« déjà prise »). Le commerce et l'admin
+// sont prévenus avec le nom du livreur.
+courierRouter.post(
+  '/courier/requests/:id/accept',
+  requireCourier,
+  async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(404).json({ ok: false, error: 'order_not_found' });
+    }
+    const now = new Date().toISOString();
+    const result = await run(
+      `UPDATE orders SET courier_id = $1, updated_at = $2
+       WHERE id = $3
+         AND courier_id IS NULL
+         AND courier_requested_at IS NOT NULL
+         AND mode = 'livraison'
+         AND status IN ('en_preparation', 'prete')
+       RETURNING *`,
+      req.courier.id,
+      now,
+      id,
+    );
+    if (result.rows.length === 0) {
+      const order = await get('SELECT * FROM orders WHERE id = $1', id);
+      if (!order || !order.courier_requested_at) {
+        return res.status(404).json({ ok: false, error: 'request_not_found' });
+      }
+      return res.status(409).json({ ok: false, error: 'request_closed' });
+    }
+    const full = await loadOrderWithItems(id);
+    notifyCourierRequestAccepted(
+      full,
+      req.courier.name || req.courier.username,
+    ).catch((err) =>
+      console.error('[fcm] notifyCourierRequestAccepted :', err.message),
+    );
+    // Suivi client : compte Soukly rattaché par téléphone (déjà
+    // visible dans ses commandes) ou lien /track partagé par le
+    // commerce. Envoi SMS du lien = phase SMS en dernier, hook
+    // sans envoi pour l'instant.
+    notifyTrackingLinkSms(full).catch(() => {});
+    return res.json({ ok: true, order: full });
+  },
+);
 
 // POST /api/courier/deliveries/{id}/start — démarrer la livraison :
 // la commande passe en « en_livraison » (livreur en route) et

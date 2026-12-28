@@ -18,6 +18,7 @@ import {
   fcmStatus,
   isValidNotificationSound,
   messageNotificationBody,
+  merchantDeliveryBody,
   messageNotificationTitle,
   newOrderBody,
   notificationSoundSettings,
@@ -481,4 +482,23 @@ test('fcmStatus : non configuré, invalide, puis configuré', () => {
   });
   delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   resetFcmStateForTests();
+});
+
+// v29 : le commerce est prévenu quand le livreur démarre et quand
+// la commande est livrée (textes purs, envoi FCM simulé ailleurs).
+test('merchantDeliveryBody : départ et fin de livraison', () => {
+  const order = { delivery_code: '123456' };
+  assert.equal(
+    merchantDeliveryBody('en_livraison', order),
+    'Le livreur a démarré la livraison de la commande (code 123456).',
+  );
+  assert.equal(
+    merchantDeliveryBody('terminee', order),
+    'La commande (code 123456) a été livrée au client.',
+  );
+  assert.equal(merchantDeliveryBody('prete', order), null);
+  assert.equal(
+    merchantDeliveryBody('terminee', {}),
+    'La commande a été livrée au client.',
+  );
 });

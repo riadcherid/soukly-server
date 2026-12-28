@@ -874,17 +874,45 @@ function parseAiProductJson(text) {
   }
 }
 
-// POST /api/admin/ai/describe-photo — description IA en français depuis une photo.
-adminRouter.post('/ai/describe-photo', async (req, res) => {
-  const body = req.body || {};
-  const data_base64 = String(body.data_base64 || '');
-  const mime_type = String(body.mime_type || 'image/jpeg');
-  const name = String(body.name || '').trim();
-  if (!data_base64) return res.status(400).json({ ok: false, error: 'photo_required' });
+/// Description IA d'une photo produit (nom, description, rayon),
+/// partagée admin + commerce (v29 : le commerce a la même
+/// proposition IA que l'admin, modifiable avant enregistrement).
+/// Utilise la clé IA des réglages admin (Gemini ou OpenAI) ; sans
+/// clé, erreur codée 'no_key' — aucune fausse proposition.
+/// Renvoie { description, suggested_name, suggested_category }.
+export async function describeProductPhoto(body) {
+  const data_base64 = String(body?.data_base64 || '');
+  const mime_type = String(body?.mime_type || 'image/jpeg');
+  const name = String(body?.name || '').trim();
+  if (!data_base64) {
+    const err = new Error('photo_required');
+    err.code = 'photo_required';
+    err.status = 400;
+    throw err;
+  }
+  // Borne de taille : la photo part en base64 dans le corps JSON
+  // (l'app compresse à 1024 px avant envoi).
+  if (data_base64.length > 8 * 1024 * 1024) {
+    const err = new Error('photo_too_large');
+    err.code = 'photo_too_large';
+    err.status = 400;
+    throw err;
+  }
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime_type)) {
+    const err = new Error('invalid_file_type');
+    err.code = 'invalid_file_type';
+    err.status = 400;
+    throw err;
+  }
 
   const stored = await getSetting('ai');
   const s = aiSettingsFromStore(stored);
-  if (!s.api_key) return res.status(400).json({ ok: false, error: 'no_key' });
+  if (!s.api_key) {
+    const err = new Error('no_key');
+    err.code = 'no_key';
+    err.status = 400;
+    throw err;
+  }
 
   const categories = await all('SELECT key, label FROM categories ORDER BY sort');
   const categoryList = categories.map((c) => `${c.key} (${c.label})`).join(', ');
@@ -920,26 +948,46 @@ adminRouter.post('/ai/describe-photo', async (req, res) => {
     }
     const parsed = parseAiProductJson(text);
     if (!parsed || !parsed.description) {
-      return res.json({
-        ok: true,
+      return {
         description: String(text || '').trim().slice(0, 300),
         suggested_name: name || null,
         suggested_category: null,
         raw: true,
-      });
+      };
     }
     const categoryOk = categories.some((c) => c.key === parsed.category);
-    return res.json({
-      ok: true,
+    return {
       description: String(parsed.description || '').trim(),
       suggested_name: String(parsed.name || name || '').trim() || null,
       suggested_category: categoryOk ? parsed.category : null,
-    });
+    };
   } catch (err) {
     console.error('[ai/describe-photo]', err.message);
-    return res.status(502).json({ ok: false, error: 'ai_error', message: err.message });
+    const wrapped = new Error(err.message);
+    wrapped.code = 'ai_error';
+    wrapped.status = 502;
+    throw wrapped;
   }
-});
+}
+
+/// Réponse HTTP commune des routes describe-photo (admin/commerce).
+export async function handleDescribePhoto(req, res) {
+  try {
+    const result = await describeProductPhoto(req.body || {});
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    const status = err.status || 502;
+    const code = err.code || 'ai_error';
+    return res.status(status).json({
+      ok: false,
+      error: code,
+      ...(code === 'ai_error' ? { message: err.message } : {}),
+    });
+  }
+}
+
+// POST /api/admin/ai/describe-photo — description IA en français depuis une photo.
+adminRouter.post('/ai/describe-photo', handleDescribePhoto);
 
 // POST /api/admin/ai/test-key — tester la clé IA (petit appel texte).
 adminRouter.post('/ai/test-key', async (req, res) => {
