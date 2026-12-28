@@ -617,6 +617,16 @@ authRouter.post('/auth/change-password', requireAuth, async (req, res) => {
      WHERE id = $2 RETURNING *`,
     password_hash, req.customer.id,
   );
+  // Identité unique (v28) : synchroniser le mot de passe du compte
+  // unique rattaché, sans import (évite le cycle auth <-> identity).
+  if (result.rows[0].user_id) {
+    await run(
+      'UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3',
+      password_hash,
+      new Date().toISOString(),
+      result.rows[0].user_id,
+    );
+  }
   return res.json({ ok: true, token: signToken(result.rows[0]) });
 });
 

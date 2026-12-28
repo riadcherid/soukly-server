@@ -21,8 +21,20 @@ import { statsRouter } from './stats.js';
 import { messagesRouter } from './messages.js';
 import { merchantsRouter, adminMerchantsRouter } from './merchants.js';
 import { authV2Router, adminAccountsRouter } from './auth-v2.js';
+import { identityRouter, migrateIdentities } from './identity.js';
 
 await initSchema();
+
+// Identité unique multirôle (v28) : rattache les comptes
+// historiques (client/commerce/livreur) par courriel, idempotent.
+// Un échec ne bloque pas le démarrage : les anciennes connexions
+// par rôle continuent et le rattachement se refait à la session.
+try {
+  const migrated = await migrateIdentities();
+  console.log('[identity] rattachement multirôle :', migrated);
+} catch (err) {
+  console.error('[identity] migration multirôle échouée :', err.message);
+}
 
 // Base neuve (ex. premier démarrage sur Render) : on remplit le catalogue
 // depuis catalog.json. Sinon on ne touche à rien (prix du matin préservés).
@@ -68,7 +80,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.8.4' });
+  res.json({ ok: true, service: 'soukly-server', version: '0.8.5' });
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).
@@ -79,6 +91,7 @@ app.get('/privacy', (req, res) => {
 app.use('/api', catalogRouter);
 app.use('/api', authRouter);
 app.use('/api', authV2Router);
+app.use('/api', identityRouter);
 app.use('/api', ordersRouter);
 app.use('/api', courierRouter);
 app.use('/api', notificationsRouter);

@@ -71,6 +71,7 @@ import { publicCourier, signCourierToken } from './courier.js';
 import { adminEnvConfigured, getSetting, requireAdmin } from './admin.js';
 import { notifyAccountDecision } from './notifications.js';
 import { validateFullAddress } from './address.js';
+import { linkAccountToIdentity } from './identity.js';
 
 
 export const PASSWORD_MIN_LENGTH = 12;
@@ -864,6 +865,14 @@ authV2Router.post('/auth/v2/register', rateLimit({ max: 20 }), async (req, res) 
   }
 
   await logSecurityEvent(fields.role, account.id, 'register');
+  // Identité unique (v28) : rattacher le nouveau compte dès sa
+  // création (best effort — l'inscription ne doit jamais échouer
+  // à cause du rattachement, refait à la première session).
+  try {
+    await linkAccountToIdentity(fields.role, account.id, 'register');
+  } catch (err) {
+    console.error('[identity] rattachement inscription :', err.message);
+  }
   const sent = await sendEmailCode({
     purpose: 'register',
     role: fields.role,
@@ -1124,6 +1133,13 @@ authV2Router.post('/auth/v2/login', rateLimit({ max: 30 }), async (req, res) => 
   // client resté en attente (ne devrait pas arriver).
   const ready = await refreshActivation(role, account);
   await logSecurityEvent(role, ready.id, 'login_success');
+  // Identité unique (v28) : rattachement à la volée pour les
+  // comptes créés avant la migration (best effort).
+  try {
+    await linkAccountToIdentity(role, ready.id, 'login');
+  } catch (err) {
+    console.error('[identity] rattachement connexion :', err.message);
+  }
   return res.json({
     ok: true,
     role,
@@ -1318,13 +1334,27 @@ authV2Router.post('/auth/v2/reset-password', rateLimit({ max: 30 }), async (req,
   });
   if (!verified.ok) return codeErrorResponse(res, verified);
   const table = ROLE_TABLES[role];
-  await run(
+  const newHash = bcrypt.hashSync(password, 10);
+  const updated = await run(
     `UPDATE ${table}
      SET password_hash = $1, session_version = session_version + 1
-     WHERE id = $2`,
-    bcrypt.hashSync(password, 10),
+     WHERE id = $2 RETURNING user_id`,
+    newHash,
     account.id,
   );
+  // Identité unique (v28) : le nouveau mot de passe devient celui
+  // du compte unique (sessions d'identité invalidées aussi).
+  const linkedUserId = updated.rows[0]?.user_id;
+  if (linkedUserId) {
+    await run(
+      `UPDATE users SET password_hash = $1,
+         session_version = session_version + 1, updated_at = $2
+       WHERE id = $3`,
+      newHash,
+      new Date().toISOString(),
+      linkedUserId,
+    );
+  }
   await logSecurityEvent(role, account.id, 'password_reset');
   notifySecurityByEmail(destination, 'password_reset');
   return res.json({ ok: true });

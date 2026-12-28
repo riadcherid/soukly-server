@@ -737,3 +737,70 @@ ALTER TABLE customers ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS city TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS country TEXT
   NOT NULL DEFAULT 'Canada';
+
+-- Identité unique multirôle (v28, 2026-12-28) : un compte, plusieurs
+-- espaces (client / commerce / livreur / administrateur).
+-- `users` = identité unique ; `user_roles` = espaces rattachés.
+-- Les tables historiques (customers / merchants / couriers) restent
+-- la source de vérité métier (commandes, produits, livraisons) et
+-- reçoivent seulement un `user_id` nullable : aucun compte existant
+-- n'est supprimé ni déplacé, la migration (src/identity.js,
+-- idempotente, au démarrage) rattache par courriel quand c'est
+-- possible, sinon les comptes coexistent sous des identités
+-- distinctes et les anciennes connexions par rôle continuent.
+-- Le rôle admin n'est JAMAIS créé depuis le client : il est accordé
+-- côté serveur uniquement (courriel ADMIN_EMAIL configuré).
+CREATE TABLE IF NOT EXISTS users (
+  id SERIAL PRIMARY KEY,
+  email TEXT,
+  phone TEXT,
+  first_name TEXT,
+  last_name TEXT,
+  name TEXT,
+  password_hash TEXT,
+  email_verified_at TEXT,
+  phone_verified_at TEXT,
+  language TEXT,
+  terms_accepted_at TEXT,
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'suspended', 'deleted')),
+  session_version INTEGER NOT NULL DEFAULT 0,
+  last_space TEXT
+    CHECK (last_space IS NULL OR last_space IN
+           ('client', 'merchant', 'courier', 'admin')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- Courriel d'identité unique quand il est présent (les identités de
+-- coexistence sans courriel — doublon de rôle déjà pris — restent
+-- possibles avec email NULL).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+  ON users (email) WHERE email IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS user_roles (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL
+    CHECK (role IN ('client', 'merchant', 'courier', 'admin')),
+  -- Statut d'espace mis en cache (recalculé à chaque session) :
+  -- active | pending | documents_required | suspended | refused.
+  status TEXT NOT NULL DEFAULT 'pending',
+  customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+  merchant_id INTEGER REFERENCES merchants(id) ON DELETE SET NULL,
+  courier_id INTEGER REFERENCES couriers(id) ON DELETE SET NULL,
+  granted_by TEXT NOT NULL DEFAULT 'migration',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (user_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles (user_id);
+
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS user_id INTEGER
+  REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS user_id INTEGER
+  REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS user_id INTEGER
+  REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_customers_user ON customers (user_id);
+CREATE INDEX IF NOT EXISTS idx_merchants_user ON merchants (user_id);
+CREATE INDEX IF NOT EXISTS idx_couriers_user ON couriers (user_id);
