@@ -68,7 +68,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.8.3' });
+  res.json({ ok: true, service: 'soukly-server', version: '0.8.4' });
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).

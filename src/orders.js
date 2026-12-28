@@ -1045,6 +1045,43 @@ ordersRouter.get('/orders/:id/courier-position', requireAuth, async (req, res) =
   });
 });
 
+// GET /api/admin/orders/{id}/courier-position — position du
+// livreur pour la supervision admin (carte dans le détail de la
+// commande), tant que la commande n'est pas terminée/annulée.
+ordersRouter.get(
+  '/admin/orders/:id/courier-position',
+  requireAdmin,
+  async (req, res) => {
+    const id = Number(req.params.id);
+    const order = await get('SELECT * FROM orders WHERE id = $1', id);
+    if (!order) {
+      return res.status(404).json({ ok: false, error: 'order_not_found' });
+    }
+    if (['terminee', 'annulee', 'refusee'].includes(order.status)) {
+      return res
+        .status(404)
+        .json({ ok: false, error: 'position_not_available' });
+    }
+    const position = await get(
+      'SELECT lat, lng, updated_at FROM courier_positions WHERE order_id = $1',
+      id,
+    );
+    if (!position) {
+      return res
+        .status(404)
+        .json({ ok: false, error: 'position_not_available' });
+    }
+    return res.json({
+      ok: true,
+      position: {
+        lat: position.lat,
+        lng: position.lng,
+        updated_at: position.updated_at,
+      },
+    });
+  },
+);
+
 // POST /api/admin/orders/{id}/resend-receipt — renvoyer le reçu par
 // e-mail (si le client a un e-mail et que le reçu n'a pas été envoyé).
 ordersRouter.post('/admin/orders/:id/resend-receipt', requireAdmin, async (req, res) => {
