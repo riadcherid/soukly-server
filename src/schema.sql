@@ -842,3 +842,95 @@ ALTER TABLE order_items ALTER COLUMN product_id DROP NOT NULL;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_token TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_tracking_token
   ON orders(tracking_token) WHERE tracking_token IS NOT NULL;
+
+-- Notation / évaluation (v30, demande Riad 2026-12-28) : un avis
+-- par commande, par auteur et par entité évaluée (commerce,
+-- produit ou livreur), seulement sur commande terminée (règle
+-- portée par src/reviews.js, pas par le schéma). reviewer_id est
+-- un entier libre (pas de FK) : reviewer_role dit de quel compte
+-- il s'agit — aujourd'hui 'client' seulement, la colonne laisse la
+-- porte ouverte aux autres rôles. target_id libre aussi : il
+-- pointe vers merchants, products ou couriers selon target_type.
+-- tags / photos : tableaux JSON (codes de motifs prédéfinis et
+-- image_key des photos uploadées, validés côté serveur).
+-- moderation_status : 'visible' (normal), 'signale' (au moins un
+-- signalement, toujours affiché), 'masque' (retiré par l'admin,
+-- exclu des listes publiques et des moyennes).
+CREATE TABLE IF NOT EXISTS reviews (
+  id SERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  reviewer_id INTEGER NOT NULL,
+  reviewer_role TEXT NOT NULL CHECK (reviewer_role IN ('client')),
+  target_id INTEGER NOT NULL,
+  target_type TEXT NOT NULL
+    CHECK (target_type IN ('merchant', 'product', 'courier')),
+  rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+  comment TEXT,
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  photos JSONB NOT NULL DEFAULT '[]'::jsonb,
+  merchant_reply TEXT,
+  merchant_reply_at TEXT,
+  moderation_status TEXT NOT NULL DEFAULT 'visible'
+    CHECK (moderation_status IN ('visible', 'signale', 'masque')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (order_id, reviewer_id, reviewer_role, target_type, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_target
+  ON reviews (target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_order ON reviews (order_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_moderation
+  ON reviews (moderation_status);
+CREATE INDEX IF NOT EXISTS idx_reviews_reviewer
+  ON reviews (reviewer_role, reviewer_id, created_at);
+
+-- Signalements d'avis abusifs : un seul par personne et par avis.
+CREATE TABLE IF NOT EXISTS review_reports (
+  id SERIAL PRIMARY KEY,
+  review_id INTEGER NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+  reporter_id INTEGER NOT NULL,
+  reporter_role TEXT NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (review_id, reporter_id, reporter_role)
+);
+CREATE INDEX IF NOT EXISTS idx_review_reports_review
+  ON review_reports (review_id);
+
+-- Historique de modération : signalements et actions admin
+-- (masquer / restaurer), avec acteur et raison.
+CREATE TABLE IF NOT EXISTS review_moderation_history (
+  id SERIAL PRIMARY KEY,
+  review_id INTEGER NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+  action TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_moderation_history_review
+  ON review_moderation_history (review_id);
+
+-- Refonte « Mon compte » (v31, demande Riad 2026-12-28) :
+-- préférences de notifications du client (suivi de commande
+-- activé par défaut, promotions en opt-in) et favoris réels
+-- (commerces / produits). target_id est un entier libre : il
+-- pointe vers merchants ou products selon target_type (validé
+-- côté serveur, src/favorites.js). La suppression du compte
+-- client emporte ses favoris (CASCADE).
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS notification_preferences
+  JSONB NOT NULL
+  DEFAULT '{"order_updates":true,"promotions":false}'::jsonb;
+UPDATE customers
+  SET notification_preferences =
+    '{"order_updates":true,"promotions":false}'::jsonb
+  WHERE notification_preferences IS NULL;
+
+CREATE TABLE IF NOT EXISTS customer_favorites (
+  customer_id INTEGER NOT NULL
+    REFERENCES customers(id) ON DELETE CASCADE,
+  target_type TEXT NOT NULL
+    CHECK (target_type IN ('merchant', 'product')),
+  target_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (customer_id, target_type, target_id)
+);

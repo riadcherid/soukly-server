@@ -17,6 +17,7 @@ import {
   normalizeCountry,
 } from './address.js';
 import {
+  deleteUploadedPhoto,
   photoUrl,
   photoUpload,
   photoUploadError,
@@ -56,6 +57,62 @@ function isValidUsername(username) {
   return USERNAME_REGEX.test(normalizeUsername(username));
 }
 
+// Préférences de notifications client (v31, refonte Mon compte) :
+// suivi de commande activé par défaut, promotions désactivées
+// (opt-in explicite). Stockées en JSONB sur customers.
+export const DEFAULT_NOTIFICATION_PREFERENCES = {
+  order_updates: true,
+  promotions: false,
+};
+
+/// Normalise une valeur stockée (objet JSONB, chaîne JSON, null,
+/// champs manquants ou invalides) vers la forme du contrat :
+/// toujours les deux booléens, défauts appliqués champ par champ.
+export function normalizeNotificationPreferences(value) {
+  let parsed = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      parsed = null;
+    }
+  }
+  const source =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {};
+  return {
+    order_updates:
+      typeof source.order_updates === 'boolean'
+        ? source.order_updates
+        : DEFAULT_NOTIFICATION_PREFERENCES.order_updates,
+    promotions:
+      typeof source.promotions === 'boolean'
+        ? source.promotions
+        : DEFAULT_NOTIFICATION_PREFERENCES.promotions,
+  };
+}
+
+/// Validation pure d'un PUT préférences : au moins un des deux
+/// champs, chacun booléen strict quand il est présent (un PUT
+/// partiel ne change que le champ envoyé). Renvoie { error } ou
+/// { fields } (champs validés seulement).
+export function validateNotificationPreferencesInput(body) {
+  const fields = {};
+  for (const key of ['order_updates', 'promotions']) {
+    if (body?.[key] !== undefined) {
+      if (typeof body[key] !== 'boolean') {
+        return { error: `${key}_invalid` };
+      }
+      fields[key] = body[key];
+    }
+  }
+  if (Object.keys(fields).length === 0) {
+    return { error: 'nothing_to_update' };
+  }
+  return { fields };
+}
+
 function publicCustomer(row) {
   return {
     id: row.id,
@@ -84,6 +141,11 @@ function publicCustomer(row) {
     country: row.country || 'Canada',
     latitude: row.latitude == null ? null : Number(row.latitude),
     longitude: row.longitude == null ? null : Number(row.longitude),
+    // Préférences de notifications (v31) : toujours les deux
+    // booléens, défauts si la colonne est vide/ancienne ligne.
+    notification_preferences: normalizeNotificationPreferences(
+      row.notification_preferences,
+    ),
   };
 }
 
@@ -593,6 +655,71 @@ authRouter.post('/auth/me/photo', requireAuth, (req, res) => {
     });
   });
 });
+
+// DELETE /api/auth/me/photo — supprimer sa photo de profil
+// (v31, refonte Mon compte) : photo_key remis à NULL et fichier
+// supprimé du disque s'il est présent. Idempotent : sans photo,
+// renvoie quand même le client à jour.
+authRouter.delete(
+  '/auth/me/photo',
+  requireAuth,
+  rateLimit({ max: 30 }),
+  async (req, res) => {
+    const previousKey = req.customer.photo_key || null;
+    const result = await run(
+      'UPDATE customers SET photo_key = NULL WHERE id = $1 RETURNING *',
+      req.customer.id,
+    );
+    if (previousKey) deleteUploadedPhoto(previousKey);
+    return res.json({
+      ok: true,
+      customer: publicCustomer(result.rows[0]),
+    });
+  },
+);
+
+// GET /api/auth/me/notification-preferences — préférences de
+// notifications du client connecté (défauts si jamais réglées).
+authRouter.get('/auth/me/notification-preferences', requireAuth, (req, res) => {
+  return res.json({
+    ok: true,
+    preferences: normalizeNotificationPreferences(
+      req.customer.notification_preferences,
+    ),
+  });
+});
+
+// PUT /api/auth/me/notification-preferences — régler ses
+// préférences : { order_updates, promotions } booléens (partiel
+// accepté, seul le champ envoyé change). Réponse : préférences
+// complètes après mise à jour + client sérialisé.
+authRouter.put(
+  '/auth/me/notification-preferences',
+  requireAuth,
+  rateLimit({ max: 60 }),
+  async (req, res) => {
+    const { error, fields } = validateNotificationPreferencesInput(req.body);
+    if (error) return res.status(400).json({ ok: false, error });
+    const preferences = {
+      ...normalizeNotificationPreferences(
+        req.customer.notification_preferences,
+      ),
+      ...fields,
+    };
+    const result = await run(
+      `UPDATE customers
+       SET notification_preferences = $1::jsonb
+       WHERE id = $2 RETURNING *`,
+      JSON.stringify(preferences),
+      req.customer.id,
+    );
+    return res.json({
+      ok: true,
+      preferences,
+      customer: publicCustomer(result.rows[0]),
+    });
+  },
+);
 
 // POST /api/auth/change-password — changer son mot de passe (JWT
 // client). Le mot de passe actuel doit être correct, sinon erreur

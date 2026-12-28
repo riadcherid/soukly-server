@@ -28,6 +28,15 @@ function toProduct(row) {
     available: row.available === true,
     image_key: row.image_key,
     photo_url: photoUrl(row.image_key),
+    // Notation clients du produit (v30) : moyenne une décimale
+    // ou null si aucun avis, nombre d'avis (masqués exclus,
+    // agrégat joint dans PUBLIC_PRODUCT_SQL).
+    rating_average:
+      row.rating_average == null ||
+      !Number.isFinite(Number(row.rating_average))
+        ? null
+        : Math.round(Number(row.rating_average) * 10) / 10,
+    rating_count: Number(row.rating_count || 0),
   };
 }
 
@@ -40,8 +49,16 @@ export { toProduct };
 // refusés ou suspendus. Les produits historiques (merchant_id
 // NULL) restent publics comme avant.
 export const PUBLIC_PRODUCT_SQL = `
-  SELECT p.* FROM products p
+  SELECT p.*, ra.rating_average, ra.rating_count FROM products p
   LEFT JOIN merchants m ON m.id = p.merchant_id
+  LEFT JOIN (
+    SELECT target_id,
+      AVG(rating) AS rating_average,
+      COUNT(*)::int AS rating_count
+    FROM reviews
+    WHERE target_type = 'product' AND moderation_status <> 'masque'
+    GROUP BY target_id
+  ) ra ON ra.target_id = p.id
   WHERE p.merchant_id IS NULL
      OR (
        m.status = 'approuve'

@@ -362,6 +362,34 @@ export function validateMerchantProfileUpdate(body, secret) {
   return { updates };
 }
 
+/// Champs de notation (v30) lus depuis l'agrégat joint aux
+/// requêtes (rating_average / rating_count, avis masqués exclus) :
+/// moyenne une décimale ou null si aucun avis, nombre d'avis.
+/// Ligne sans agrégat (ancien appel) = null / 0, jamais undefined.
+function ratingFields(row) {
+  const average =
+    row.rating_average == null ? null : Number(row.rating_average);
+  return {
+    rating_average:
+      average != null && Number.isFinite(average)
+        ? Math.round(average * 10) / 10
+        : null,
+    rating_count: Number(row.rating_count || 0),
+  };
+}
+
+/// Agrégat de notation par commerce, à joindre (LEFT JOIN) aux
+/// requêtes liste/détail : une seule requête, pas de N+1.
+const MERCHANT_RATING_JOIN = `
+  LEFT JOIN (
+    SELECT target_id,
+      AVG(rating) AS rating_average,
+      COUNT(*)::int AS rating_count
+    FROM reviews
+    WHERE target_type = 'merchant' AND moderation_status <> 'masque'
+    GROUP BY target_id
+  ) ra ON ra.target_id = merchants.id`;
+
 /// Vue publique d'un commerce (liste + détail client) : jamais le
 /// courriel de connexion, le mot de passe ni la commission.
 export function publicMerchant(row) {
@@ -389,6 +417,9 @@ export function publicMerchant(row) {
       row.delivery_radius_km == null ? null : Number(row.delivery_radius_km),
     latitude: row.latitude == null ? null : Number(row.latitude),
     longitude: row.longitude == null ? null : Number(row.longitude),
+    // Notation clients (v30) : moyenne une décimale ou null
+    // (« Nouveau sur Soukly » côté appli) + nombre d'avis.
+    ...ratingFields(row),
     created_at: row.created_at,
   };
 }
@@ -555,6 +586,9 @@ export function merchantProduct(row) {
     available: row.available === true,
     image_key: row.image_key ?? null,
     photo_url: photoUrl(row.image_key),
+    // Notation clients du produit (v30), même forme que le
+    // catalogue public.
+    ...ratingFields(row),
   };
 }
 
@@ -977,15 +1011,29 @@ merchantsRouter.get('/merchants/me/products', requireMerchant, async (req, res) 
   if (availableRaw && availableRaw !== 'true' && availableRaw !== 'false') {
     return res.status(400).json({ ok: false, error: 'available_invalid' });
   }
+  // Notation par produit jointe en agrégat (v30, pas de N+1).
+  const productRatingJoin = `
+    LEFT JOIN (
+      SELECT target_id,
+        AVG(rating) AS rating_average,
+        COUNT(*)::int AS rating_count
+      FROM reviews
+      WHERE target_type = 'product' AND moderation_status <> 'masque'
+      GROUP BY target_id
+    ) ra ON ra.target_id = products.id`;
   const rows = availableRaw
     ? await all(
-        `SELECT * FROM products WHERE merchant_id = $1 AND available = $2
-         ORDER BY id`,
+        `SELECT products.*, ra.rating_average, ra.rating_count
+         FROM products ${productRatingJoin}
+         WHERE products.merchant_id = $1 AND products.available = $2
+         ORDER BY products.id`,
         req.merchant.id,
         availableRaw === 'true',
       )
     : await all(
-        'SELECT * FROM products WHERE merchant_id = $1 ORDER BY id',
+        `SELECT products.*, ra.rating_average, ra.rating_count
+         FROM products ${productRatingJoin}
+         WHERE products.merchant_id = $1 ORDER BY products.id`,
         req.merchant.id,
       );
   return res.json({ ok: true, products: rows.map(merchantProduct) });
@@ -1131,7 +1179,9 @@ merchantsRouter.get('/merchants', async (req, res) => {
     );
   }
   const rows = await all(
-    `SELECT * FROM merchants WHERE ${clauses.join(' AND ')}
+    `SELECT merchants.*, ra.rating_average, ra.rating_count
+     FROM merchants ${MERCHANT_RATING_JOIN}
+     WHERE ${clauses.join(' AND ')}
      ORDER BY halal_verified DESC, name`,
     ...params,
   );
@@ -1147,7 +1197,9 @@ merchantsRouter.get('/merchants/:id', async (req, res) => {
     return res.status(404).json({ ok: false, error: 'merchant_not_found' });
   }
   const merchant = await get(
-    `SELECT * FROM merchants WHERE id = $1 AND status = 'approuve'
+    `SELECT merchants.*, ra.rating_average, ra.rating_count
+     FROM merchants ${MERCHANT_RATING_JOIN}
+     WHERE merchants.id = $1 AND status = 'approuve'
         AND ${MERCHANT_PROFILE_COMPLETE_SQL}
         AND ${MERCHANT_VERIFIED_SQL}`,
     id,

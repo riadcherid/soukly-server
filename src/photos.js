@@ -38,6 +38,34 @@ export function photoUrl(image_key) {
   return `/api/images/${encodeURIComponent(String(image_key))}`;
 }
 
+/// Supprime le fichier d'une photo uploadée (suppression de la
+/// photo de profil, v31). Même validation de clé que le service
+/// d'images : caractères sûrs, extension image, jamais de
+/// traversée de chemin hors du dossier d'upload. Renvoie true si
+/// un fichier a été supprimé, false si la clé est invalide ou le
+/// fichier déjà absent (suppression idempotente). `dir` est
+/// injectable pour les tests.
+export function deleteUploadedPhoto(key, dir = UPLOAD_DIR) {
+  if (
+    typeof key !== 'string' ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(key) ||
+    key.includes('..') ||
+    !EXT_TO_MIME[path.extname(key).toLowerCase()]
+  ) {
+    return false;
+  }
+  const filePath = path.resolve(dir, key);
+  if (!filePath.startsWith(path.resolve(dir) + path.sep)) return false;
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    // Déjà absent ou illisible : la suppression en base reste
+    // valable, on ne fait pas échouer la requête pour le disque.
+    return false;
+  }
+}
+
 // Nom unique : horodatage + 8 octets aléatoires + extension selon le type MIME
 // (jamais le nom d'origine, pour éviter toute injection de chemin).
 const storage = multer.diskStorage({
