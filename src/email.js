@@ -542,14 +542,30 @@ export async function sendOrderReceipt(orderId) {
       items,
       customerName: order.customer_name,
     });
-    await sendMail({ settings, to, subject: mail.subject, text: mail.text, html: mail.html });
+    // Audit : réserver l'envoi ATOMIQUEMENT avant d'envoyer — deux
+    // déclencheurs concurrents (admin + livreur) ne peuvent plus
+    // envoyer le reçu deux fois. Échec d'envoi = réservation
+    // retirée pour permettre un renvoi.
     const now = new Date().toISOString();
-    await run(
+    const claimed = await run(
       `UPDATE orders SET receipt_email_sent_at = $1
-       WHERE id = $2 AND receipt_email_sent_at IS NULL`,
+       WHERE id = $2 AND receipt_email_sent_at IS NULL RETURNING id`,
       now, orderId,
     );
-    console.log(`[receipt] reçu envoyé à ${to} pour la commande n° ${orderId}`);
+    if (claimed.rows.length === 0) {
+      return { ok: false, sent: false, reason: 'already_sent' };
+    }
+    try {
+      await sendMail({ settings, to, subject: mail.subject, text: mail.text, html: mail.html });
+    } catch (err) {
+      await run(
+        `UPDATE orders SET receipt_email_sent_at = NULL
+         WHERE id = $1 AND receipt_email_sent_at = $2`,
+        orderId, now,
+      );
+      throw err;
+    }
+    console.log(`[receipt] reçu envoyé pour la commande n° ${orderId}`);
     return { ok: true, sent: true, sent_at: now, to };
   } catch (err) {
     console.error(`[receipt] échec d'envoi pour la commande n° ${orderId} :`, err.message);

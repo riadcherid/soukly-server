@@ -10,7 +10,7 @@
 import { Router } from 'express';
 import { all, get, run } from './db.js';
 import { requireAdmin } from './admin.js';
-import { loadOrderWithItems } from './orders.js';
+import { serializeOrdersWithItems } from './orders.js';
 
 const MONTREAL_DATE_SQL =
   `(created_at::timestamptz AT TIME ZONE 'America/Toronto')::date`;
@@ -81,16 +81,21 @@ async function dayMarginsByDate() {
 }
 
 async function dayOrders(date) {
+  // Audit : une requête commandes + une requête articles (avant :
+  // deux requêtes par commande du jour).
   const rows = await all(
-    `SELECT id FROM orders WHERE ${MONTREAL_DATE_SQL} = $1 ORDER BY daily_number, id`,
+    `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
+            COALESCE(c.email, c.google_email) AS customer_email,
+            cr.username AS courier_name, m.name AS merchant_name
+     FROM orders o
+     LEFT JOIN customers c ON c.id = o.customer_id
+     LEFT JOIN couriers cr ON cr.id = o.courier_id
+     LEFT JOIN merchants m ON m.id = o.merchant_id
+     WHERE (o.created_at::timestamptz AT TIME ZONE 'America/Toronto')::date = $1
+     ORDER BY o.daily_number, o.id`,
     date,
   );
-  const orders = [];
-  for (const row of rows) {
-    const full = await loadOrderWithItems(row.id, { includeHandoverCode: true });
-    if (full) orders.push(full);
-  }
-  return orders;
+  return serializeOrdersWithItems(rows, { includeHandoverCode: true });
 }
 
 function totalsFor(orders, marginCents = 0) {

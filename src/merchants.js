@@ -32,10 +32,18 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { all, get, run } from './db.js';
+import { rateLimit } from './rate-limit.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import { requireAdmin } from './admin.js';
+import { notifyAccountDecision } from './notifications.js';
 import { isValidEmail, normalizeEmail } from './email.js';
 import { haversineKm, quoteDistanceFee } from './fees.js';
-import { photoUpload, photoUploadError, photoUrl } from './photos.js';
+import {
+  photoUpload,
+  photoUploadError,
+  photoUrl,
+  validateUploadedPhoto,
+} from './photos.js';
 import {
   isLoginBlocked,
   recordLoginFailure,
@@ -43,7 +51,6 @@ import {
   sessionVersionMatches,
 } from './verification.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const JWT_EXPIRES_IN = '30d';
 // 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
 export const PASSWORD_MIN_LENGTH = 12;
@@ -364,10 +371,18 @@ export function validateMerchantRegistration(body) {
         : Number(body.longitude),
   };
   if (!fields.name) return { error: 'name_required' };
+  if (fields.name.length > 200) return { error: 'name_too_long' };
   if (!MERCHANT_TYPES.includes(fields.type)) return { error: 'type_invalid' };
   if (!fields.address) return { error: 'address_required' };
+  if (fields.address.length > 300) return { error: 'address_too_long' };
   if (!fields.city) return { error: 'city_required' };
-  if (fields.phone.length < 10) return { error: 'phone_invalid' };
+  if (fields.city.length > 120) return { error: 'city_too_long' };
+  if (fields.opening_hours && fields.opening_hours.length > 200) {
+    return { error: 'opening_hours_too_long' };
+  }
+  if (fields.phone.length < 10 || fields.phone.length > 15) {
+    return { error: 'phone_invalid' };
+  }
   if (!isValidEmail(fields.email)) return { error: 'email_invalid' };
   if (fields.password.length < PASSWORD_MIN_LENGTH) {
     return { error: 'password_too_short' };
@@ -618,8 +633,8 @@ export async function requireMerchant(req, res, next) {
     return res.status(401).json({ ok: false, error: 'auth_required' });
   }
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
-    if (payload.merchant_id == null) {
+    const payload = jwt.verify(token, JWT_SECRET, JWT_VERIFY_OPTIONS);
+    if (payload.merchant_id == null || (payload.role && payload.role !== 'merchant')) {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
     }
     const merchant = await get(
@@ -648,7 +663,7 @@ export const merchantsRouter = Router();
 // Le compte est créé en_attente : il n'apparaît pas dans la liste
 // publique et ne peut pas se connecter tant que Riad ne l'approuve
 // pas dans l'admin.
-merchantsRouter.post('/merchants/register', async (req, res) => {
+merchantsRouter.post('/merchants/register', rateLimit({ max: 20 }), async (req, res) => {
   const { error, fields } = validateMerchantRegistration(req.body);
   if (error) return res.status(400).json({ ok: false, error });
   const existing = await get(
@@ -659,8 +674,10 @@ merchantsRouter.post('/merchants/register', async (req, res) => {
     return res.status(409).json({ ok: false, error: 'email_already_registered' });
   }
   const now = new Date().toISOString();
-  const result = await run(
-    `INSERT INTO merchants
+  let result;
+  try {
+    result = await run(
+      `INSERT INTO merchants
        (name, type, description, address, city, phone, email,
         password_hash, opening_hours, delivery_radius_km,
         latitude, longitude, created_at, updated_at)
@@ -676,10 +693,16 @@ merchantsRouter.post('/merchants/register', async (req, res) => {
     bcrypt.hashSync(fields.password, 10),
     fields.opening_hours,
     fields.delivery_radius_km,
-    fields.latitude,
-    fields.longitude,
-    now,
-  );
+      fields.latitude,
+      fields.longitude,
+      now,
+    );
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ ok: false, error: 'email_already_registered' });
+    }
+    throw err;
+  }
   return res.status(201).json({
     ok: true,
     status: 'en_attente',
@@ -690,7 +713,7 @@ merchantsRouter.post('/merchants/register', async (req, res) => {
 // POST /api/merchants/login — connexion commerce (courriel + mot de
 // passe). Approuvés seulement : en attente ou refusé = message clair
 // (403), mot de passe faux = erreur générique (401).
-merchantsRouter.post('/merchants/login', async (req, res) => {
+merchantsRouter.post('/merchants/login', rateLimit({ max: 30 }), async (req, res) => {
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
   const blockKey = `merchant:${email}`;
@@ -826,6 +849,9 @@ merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, (req, res) =
     }
     if (!req.file) {
       return res.status(400).json({ ok: false, error: 'photo_required' });
+    }
+    if (!validateUploadedPhoto(req.file)) {
+      return res.status(400).json({ ok: false, error: 'invalid_file_type' });
     }
     return res.status(201).json({
       ok: true,
@@ -1025,7 +1051,7 @@ merchantsRouter.get('/merchants/:id', async (req, res) => {
 // 2026-12-24). Corps : { latitude, longitude } du client.
 // Réponse : { deliverable, distance_km, delivery_fee_cents }.
 // Le checkout par commerce (étape 2) réutilisera ce calcul.
-merchantsRouter.post('/merchants/:id/delivery-quote', async (req, res) => {
+merchantsRouter.post('/merchants/:id/delivery-quote', rateLimit({ max: 120 }), async (req, res) => {
   const id = Number(req.params.id);
   const lat = Number(req.body?.latitude);
   const lng = Number(req.body?.longitude);
@@ -1107,6 +1133,9 @@ adminMerchantsRouter.patch('/merchants/:id', async (req, res) => {
   );
   if (result.rows.length === 0) {
     return res.status(404).json({ ok: false, error: 'merchant_not_found' });
+  }
+  if (updates.status) {
+    notifyAccountDecision('merchant', id, updates.status).catch(() => {});
   }
   return res.json({ ok: true, merchant: adminMerchant(result.rows[0]) });
 });

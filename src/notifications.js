@@ -22,11 +22,12 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { requireAdmin } from './admin.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual } from './security.js';
+import { sessionVersionMatches } from './verification.js';
 import { all, get, run } from './db.js';
 
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 
 // Canal de notification Android (créé côté appli au démarrage) :
@@ -69,6 +70,21 @@ let serviceAccountCache; // undefined = pas encore lu
 let serviceAccountWarned = false;
 let cachedAccessToken = null; // { token, expiresAtMs }
 let fetchImpl = fetch;
+let tokenCleanupImpl = null; // tests uniquement
+
+/// Remplace le nettoyage des jetons périmés (tests uniquement).
+export function setTokenCleanupForTests(fn) {
+  tokenCleanupImpl = fn;
+}
+
+async function cleanupStaleToken(token) {
+  try {
+    if (tokenCleanupImpl) return await tokenCleanupImpl(token);
+    await run('DELETE FROM device_tokens WHERE token = $1', token);
+  } catch (err) {
+    console.error('[fcm] nettoyage jeton périmé :', err.message);
+  }
+}
 
 /// Remplace fetch (tests uniquement).
 export function setFetchForTests(fn) {
@@ -82,6 +98,7 @@ export function resetFcmStateForTests() {
   serviceAccountWarned = false;
   cachedAccessToken = null;
   fetchImpl = fetch;
+  tokenCleanupImpl = null;
 }
 
 function loadServiceAccount() {
@@ -248,6 +265,15 @@ async function sendToTokens(tokenRows, { title, body, data }) {
   const sent = results.filter(
     (r) => r.status === 'fulfilled' && r.value.sent,
   ).length;
+  // Audit : jeton désinstallé/périmé (404 FCM) — le retirer pour
+  // ne pas réessayer à chaque notification.
+  await Promise.allSettled(
+    results.map((r, i) =>
+      r.status === 'fulfilled' && r.value.status === 404
+        ? cleanupStaleToken(tokenRows[i].token)
+        : Promise.resolve(),
+    ),
+  );
   return { attempted: tokenRows.length, sent };
 }
 
@@ -259,10 +285,12 @@ async function sendToTokens(tokenRows, { title, body, data }) {
 /// Un même jeton peut appartenir à plusieurs destinataires à la fois
 /// (v0.7.5) : un téléphone utilisé comme client ET comme admin reçoit
 /// les notifications des deux rôles (une ligne par destinataire).
-/// `ownerType` : 'client' | 'courier' | 'admin' ; l'admin n'a pas
+/// `ownerType` : 'client' | 'courier' | 'admin' | 'merchant' ; l'admin n'a pas
 /// d'identifiant (ownerId null).
 /// `sound` (v0.7.10) : son choisi sur le téléphone ('default' |
 /// 'long' | 'alarme') — une valeur inconnue retombe sur 'default'.
+export const DEVICE_TOKEN_OWNER_TYPES = ['client', 'courier', 'admin', 'merchant'];
+
 export async function registerDeviceToken(
   ownerType,
   ownerId,
@@ -270,6 +298,9 @@ export async function registerDeviceToken(
   platform,
   sound = 'default',
 ) {
+  if (!DEVICE_TOKEN_OWNER_TYPES.includes(ownerType)) {
+    throw new Error('owner_type_invalid');
+  }
   const now = new Date().toISOString();
   const safeSound = isValidNotificationSound(sound) ? sound : 'default';
   await run(
@@ -361,6 +392,19 @@ export async function notifyCourier(courierId, { title, body, data }) {
   }
 }
 
+export async function notifyMerchant(merchantId, { title, body, data }) {
+  try {
+    const tokens = await tokensForOwner('merchant', merchantId);
+    if (tokens.length === 0) {
+      console.log('[fcm] aucun jeton commerce pour', merchantId);
+    }
+    return await sendToTokens(tokens, { title, body, data });
+  } catch (err) {
+    console.error('[fcm] notifyMerchant :', err.message);
+    return { attempted: 0, sent: 0 };
+  }
+}
+
 export async function notifyAdmins({ title, body, data }) {
   try {
     const tokens = await tokensForAdmins();
@@ -424,9 +468,11 @@ export function dropoffAdminBody(order) {
   return `Commande${deliveryCodeLabel(order)} déposée devant la porte du client (photo).`;
 }
 
-/// Nouvelle commande → tous les jetons admin (« Nouvelle commande »).
+/// Nouvelle commande → tous les jetons admin ET, pour une commande
+/// de commerce, le commerce concerné (audit : avant, le commerce
+/// n'avait ni jeton possible ni notification).
 export async function notifyNewOrder(order) {
-  return notifyAdmins({
+  const adminResult = await notifyAdmins({
     title: 'Nouvelle commande',
     body: newOrderBody(order),
     data: {
@@ -435,6 +481,20 @@ export async function notifyNewOrder(order) {
       role: 'admin',
     },
   });
+  if (order.merchant_id == null) return adminResult;
+  const merchantResult = await notifyMerchant(order.merchant_id, {
+    title: 'Nouvelle commande',
+    body: newOrderBody(order),
+    data: {
+      type: 'order',
+      order_id: String(order.id),
+      role: 'merchant',
+    },
+  });
+  return {
+    attempted: adminResult.attempted + merchantResult.attempted,
+    sent: adminResult.sent + merchantResult.sent,
+  };
 }
 
 /// Commande assignée → le livreur.
@@ -478,16 +538,49 @@ const STATUS_MESSAGES = {
 /// livraison, terminée, annulée).
 export async function notifyOrderStatusChange(order, status) {
   const msg = STATUS_MESSAGES[status];
-  if (!msg || order.customer_id == null) return { attempted: 0, sent: 0 };
-  return notifyCustomer(order.customer_id, {
-    title: msg.title,
-    body: orderStatusBody(status, order),
-    data: {
-      type: 'order',
-      order_id: String(order.id),
-      role: 'client',
-    },
-  });
+  if (!msg) return { attempted: 0, sent: 0 };
+  const results = { attempted: 0, sent: 0 };
+  const add = (r) => { results.attempted += r.attempted; results.sent += r.sent; };
+  if (order.customer_id != null) {
+    add(await notifyCustomer(order.customer_id, {
+      title: msg.title,
+      body: orderStatusBody(status, order),
+      data: { type: 'order', order_id: String(order.id), role: 'client' },
+    }));
+  }
+  // Annulation : prévenir aussi le commerce et le livreur assigné
+  // (demande Riad 2026-12-27, notifications commerce/client/livreur).
+  if (status === 'annulee') {
+    const payload = (role) => ({
+      title: 'Commande annulée',
+      body: `La commande${deliveryCodeLabel(order)} a été annulée.`,
+      data: { type: 'order', order_id: String(order.id), role },
+    });
+    if (order.merchant_id != null) add(await notifyMerchant(order.merchant_id, payload('merchant')));
+    if (order.courier_id != null) add(await notifyCourier(order.courier_id, payload('courier')));
+  }
+  return results;
+}
+
+/// Décision admin sur un compte professionnel → commerce ou livreur
+/// (approuvé / refusé). Ne lève jamais.
+export async function notifyAccountDecision(role, accountId, status) {
+  if (accountId == null || !['approuve', 'refuse'].includes(status)) {
+    return { attempted: 0, sent: 0 };
+  }
+  const approved = status === 'approuve';
+  const payload = {
+    title: approved ? 'Compte approuvé' : 'Compte refusé',
+    body: approved
+      ? (role === 'merchant'
+          ? 'Votre commerce est approuvé sur Soukly. Complétez vos informations pour apparaître aux clients.'
+          : 'Votre compte livreur est approuvé sur Soukly. Vous pouvez recevoir des livraisons.')
+      : 'Votre demande a été refusée. Contactez Soukly pour plus de détails.',
+    data: { type: 'account', role },
+  };
+  return role === 'merchant'
+    ? notifyMerchant(accountId, payload)
+    : notifyCourier(accountId, payload);
 }
 
 /// Photo de dépôt → le client ET l'admin (le livreur a déposé la
@@ -563,12 +656,6 @@ export async function notifyOrderMessage(order, from, body) {
 // Authentification (client OU livreur OU admin) pour les routes jeton
 // ---------------------------------------------------------------------------
 
-function safeEqual(a, b) {
-  const ab = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
-}
-
 /// Accepte le jeton client (JWT customer_id), le jeton livreur (JWT
 /// courier_id) ou le jeton admin (ADMIN_TOKEN). Remplit
 /// req.notifyOwner = { type: 'client'|'courier'|'admin', id }.
@@ -578,34 +665,65 @@ export async function requireAnyAuth(req, res, next) {
   if (!token) {
     return res.status(401).json({ ok: false, error: 'auth_required' });
   }
-  // 1. Jeton admin (pas un JWT).
+  // 1. Jeton admin historique (pas un JWT).
   if (ADMIN_TOKEN && safeEqual(token, ADMIN_TOKEN)) {
     req.notifyOwner = { type: 'admin', id: null };
     return next();
   }
-  // 2. JWT client ou livreur (même secret que auth.js / courier.js).
+  // 2. JWT par rôle. Audit : commerce et admin JWT acceptés (avant :
+  // refusés), version de session et statut du compte vérifiés
+  // (avant : un compte suspendu ou une session invalidée pouvait
+  // encore enregistrer un jeton).
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
-    if (payload.customer_id != null) {
+    const payload = jwt.verify(token, JWT_SECRET, JWT_VERIFY_OPTIONS);
+    if (payload.role === 'admin') {
+      req.notifyOwner = { type: 'admin', id: null };
+      return next();
+    }
+    if (payload.customer_id != null && (!payload.role || payload.role === 'client')) {
       const customer = await get(
-        'SELECT id FROM customers WHERE id = $1',
+        'SELECT id, account_status, session_version FROM customers WHERE id = $1',
         payload.customer_id,
       );
-      if (!customer) {
+      if (!customer || !sessionVersionMatches(payload, customer)) {
         return res.status(401).json({ ok: false, error: 'auth_invalid' });
+      }
+      if (
+        customer.account_status === 'suspended' ||
+        customer.account_status === 'deleted' ||
+        customer.account_status === 'pending_verification'
+      ) {
+        return res.status(403).json({ ok: false, error: 'account_suspended' });
       }
       req.notifyOwner = { type: 'client', id: customer.id };
       return next();
     }
-    if (payload.courier_id != null) {
+    if (payload.courier_id != null && (!payload.role || payload.role === 'courier')) {
       const courier = await get(
-        'SELECT id FROM couriers WHERE id = $1',
+        'SELECT id, status, session_version FROM couriers WHERE id = $1',
         payload.courier_id,
       );
-      if (!courier) {
+      if (!courier || !sessionVersionMatches(payload, courier)) {
         return res.status(401).json({ ok: false, error: 'auth_invalid' });
       }
+      if (courier.status && courier.status !== 'approuve') {
+        return res.status(403).json({ ok: false, error: 'account_suspended' });
+      }
       req.notifyOwner = { type: 'courier', id: courier.id };
+      return next();
+    }
+    if (payload.merchant_id != null && (!payload.role || payload.role === 'merchant')) {
+      const merchant = await get(
+        'SELECT id, status, suspended_at, session_version FROM merchants WHERE id = $1',
+        payload.merchant_id,
+      );
+      if (!merchant || !sessionVersionMatches(payload, merchant)) {
+        return res.status(401).json({ ok: false, error: 'auth_invalid' });
+      }
+      if (merchant.suspended_at || merchant.status !== 'approuve') {
+        return res.status(403).json({ ok: false, error: 'account_suspended' });
+      }
+      req.notifyOwner = { type: 'merchant', id: merchant.id };
       return next();
     }
   } catch {

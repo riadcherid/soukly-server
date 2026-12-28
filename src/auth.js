@@ -8,8 +8,15 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { get, run } from './db.js';
+import { rateLimit } from './rate-limit.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import { isValidEmail, normalizeEmail, receiptEmailForCustomer } from './email.js';
-import { photoUrl, photoUpload, photoUploadError } from './photos.js';
+import {
+  photoUrl,
+  photoUpload,
+  photoUploadError,
+  validateUploadedPhoto,
+} from './photos.js';
 import {
   isLoginBlocked,
   maskEmail,
@@ -20,10 +27,6 @@ import {
   verifyCode,
 } from './verification.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
-if (!process.env.JWT_SECRET) {
-  console.warn('[auth] JWT_SECRET non défini — secret de développement utilisé.');
-}
 const JWT_EXPIRES_IN = '30d';
 
 // Mot de passe des nouveaux comptes et des changements : 12
@@ -102,7 +105,10 @@ export async function requireAuth(req, res, next) {
     return res.status(401).json({ ok: false, error: 'auth_required' });
   }
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
+    const payload = jwt.verify(token, JWT_SECRET, JWT_VERIFY_OPTIONS);
+    if (payload.customer_id == null || (payload.role && payload.role !== 'client')) {
+      return res.status(401).json({ ok: false, error: 'auth_invalid' });
+    }
     const customer = await get('SELECT * FROM customers WHERE id = $1', payload.customer_id);
     if (!customer || !sessionVersionMatches(payload, customer)) {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
@@ -208,7 +214,7 @@ async function findCustomerByIdentifier(identifier) {
 // Ne crée PAS le compte : la création attend
 // POST /api/auth/register/verify. Renvoyer la même demande renvoie un
 // nouveau code (60 s minimum entre deux envois, 5 codes/heure max).
-authRouter.post('/auth/register', async (req, res) => {
+authRouter.post('/auth/register', rateLimit({ max: 20 }), async (req, res) => {
   const fields = registrationFields(req.body);
   const fieldError = registrationFieldError(fields);
   if (fieldError) {
@@ -240,7 +246,7 @@ authRouter.post('/auth/register', async (req, res) => {
 // POST /api/auth/register/verify — ÉTAPE 2 : re-valide les champs +
 // unicités, vérifie le code, puis crée le compte (même INSERT
 // qu'avant) et renvoie { token, customer } comme l'ancien register.
-authRouter.post('/auth/register/verify', async (req, res) => {
+authRouter.post('/auth/register/verify', rateLimit({ max: 30 }), async (req, res) => {
   const fields = registrationFields(req.body);
   const code = String(req.body?.code || '').trim();
   const fieldError = registrationFieldError(fields);
@@ -259,7 +265,9 @@ authRouter.post('/auth/register/verify', async (req, res) => {
   }
   const password_hash = bcrypt.hashSync(fields.password, 10);
   const created_at = new Date().toISOString();
-  const result = await run(
+  let result;
+  try {
+    result = await run(
     `INSERT INTO customers (name, username, phone, email, password_hash, auth_provider, created_at, email_verified_at, account_status)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'active') RETURNING *`,
     fields.name,
@@ -267,9 +275,15 @@ authRouter.post('/auth/register/verify', async (req, res) => {
     fields.phone,
     fields.email,
     password_hash,
-    'password',
-    created_at,
-  );
+      'password',
+      created_at,
+    );
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ ok: false, error: 'account_already_registered' });
+    }
+    throw err;
+  }
   const customer = result.rows[0];
   return res.status(201).json({
     ok: true,
@@ -278,7 +292,7 @@ authRouter.post('/auth/register/verify', async (req, res) => {
   });
 });
 
-authRouter.post('/auth/login', async (req, res) => {
+authRouter.post('/auth/login', rateLimit({ max: 30 }), async (req, res) => {
   // Identifiant unique : nom d'utilisateur OU e-mail. Le téléphone
   // reste accepté côté serveur comme repli pour les comptes anciens
   // sans e-mail ni nom d'utilisateur (voir findCustomerByIdentifier) ;
@@ -301,6 +315,12 @@ authRouter.post('/auth/login', async (req, res) => {
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
   }
   resetLoginFailures(identifier);
+  if (customer.account_status === 'suspended' || customer.account_status === 'deleted') {
+    return res.status(403).json({ ok: false, error: 'account_suspended' });
+  }
+  if (customer.account_status === 'pending_verification') {
+    return res.status(403).json({ ok: false, error: 'account_pending_verification' });
+  }
   const email = receiptEmailForCustomer(customer);
   if (!email) {
     // Compte ancien sans e-mail (repli) : pas de code, jeton direct
@@ -337,12 +357,18 @@ authRouter.post('/auth/login', async (req, res) => {
 
 // POST /api/auth/login/verify — vérifie le code de connexion puis
 // remet le jeton (mot de passe déjà vérifié à l'étape précédente).
-authRouter.post('/auth/login/verify', async (req, res) => {
+authRouter.post('/auth/login/verify', rateLimit({ max: 30 }), async (req, res) => {
   const identifier = String(req.body?.identifier ?? '').trim();
   const code = String(req.body?.code || '').trim();
   const customer = await findCustomerByIdentifier(identifier);
   if (!customer || !customer.password_hash) {
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
+  }
+  if (customer.account_status === 'suspended' || customer.account_status === 'deleted') {
+    return res.status(403).json({ ok: false, error: 'account_suspended' });
+  }
+  if (customer.account_status === 'pending_verification') {
+    return res.status(403).json({ ok: false, error: 'account_pending_verification' });
   }
   const email = receiptEmailForCustomer(customer);
   if (!email) {
@@ -514,6 +540,9 @@ authRouter.post('/auth/me/photo', requireAuth, (req, res) => {
     if (!req.file) {
       return res.status(400).json({ ok: false, error: 'photo_required' });
     }
+    if (!validateUploadedPhoto(req.file)) {
+      return res.status(400).json({ ok: false, error: 'invalid_file_type' });
+    }
     const result = await run(
       'UPDATE customers SET photo_key = $1 WHERE id = $2 RETURNING *',
       req.file.filename, req.customer.id,
@@ -542,11 +571,15 @@ authRouter.post('/auth/change-password', requireAuth, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'current_password_invalid' });
   }
   const password_hash = bcrypt.hashSync(newPassword, 10);
-  await run(
-    'UPDATE customers SET password_hash = $1 WHERE id = $2',
+  // Audit : invalider les autres sessions (session_version++) et
+  // remettre un jeton frais à cette session-ci.
+  const result = await run(
+    `UPDATE customers
+     SET password_hash = $1, session_version = session_version + 1
+     WHERE id = $2 RETURNING *`,
     password_hash, req.customer.id,
   );
-  return res.json({ ok: true });
+  return res.json({ ok: true, token: signToken(result.rows[0]) });
 });
 
 // POST /api/auth/logout — jeton JWT sans état : le client jette son jeton.

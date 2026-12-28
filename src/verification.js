@@ -17,7 +17,7 @@
 // La connexion Google/Apple n'a pas de code : l'e-mail est déjà vérifié
 // par Google/Apple. Les comptes anciens sans e-mail non plus (repli).
 import crypto from 'node:crypto';
-import { get, run } from './db.js';
+import { get, run, transaction } from './db.js';
 import {
   buildVerificationCodeEmail,
   getEmailSettings,
@@ -107,72 +107,75 @@ export async function requestVerificationCode(email, purpose) {
   const now = new Date();
   const nowMs = now.getTime();
   const nowIso = now.toISOString();
-
-  // 60 s minimum entre deux envois (même e-mail + même but).
-  const last = await get(
-    `SELECT created_at FROM email_verification_codes
-     WHERE email = $1 AND purpose = $2 ORDER BY created_at DESC LIMIT 1`,
-    email,
-    purpose,
-  );
-  if (last) {
-    const waitMs = RESEND_MIN_MS - (nowMs - new Date(last.created_at).getTime());
-    if (waitMs > 0) {
-      return {
-        ok: false,
-        error: 'code_resend_too_soon',
-        retry_after_seconds: Math.ceil(waitMs / 1000),
-      };
-    }
-  }
-
-  // Max 5 codes par e-mail et par heure (même but).
-  const oneHourAgo = new Date(nowMs - 60 * 60 * 1000).toISOString();
-  const counted = await get(
-    `SELECT COUNT(*)::int AS n FROM email_verification_codes
-     WHERE email = $1 AND purpose = $2 AND created_at >= $3`,
-    email,
-    purpose,
-    oneHourAgo,
-  );
-  if (counted && counted.n >= MAX_CODES_PER_HOUR) {
-    return { ok: false, error: 'code_rate_limited' };
-  }
-
-  // Un nouveau code invalide les anciens non utilisés.
-  await run(
-    `UPDATE email_verification_codes SET used_at = $1
-     WHERE email = $2 AND purpose = $3 AND used_at IS NULL`,
-    nowIso,
-    email,
-    purpose,
-  );
-
   const code = String(crypto.randomInt(100000, 1000000));
   const codeHash = hashCode(code);
   const expiresAt = new Date(nowMs + CODE_TTL_MS).toISOString();
-  await run(
-    `INSERT INTO email_verification_codes
-       (email, purpose, code_hash, expires_at, attempts, used_at, created_at)
-     VALUES ($1, $2, $3, $4, 0, NULL, $5)`,
-    email,
-    purpose,
-    codeHash,
-    expiresAt,
-    nowIso,
-  );
+
+  // Audit : contrôle des limites + invalidation + insertion dans
+  // UNE transaction verrouillée par destination+but (advisory lock)
+  // — deux demandes concurrentes ne peuvent plus contourner le
+  // délai de renvoi ni le plafond horaire.
+  const issued = await transaction(async (db) => {
+    await db.run(
+      'SELECT pg_advisory_xact_lock(hashtext($1))',
+      `email-code:${email}:${purpose}`,
+    );
+    const last = await db.get(
+      `SELECT created_at FROM email_verification_codes
+       WHERE email = $1 AND purpose = $2 ORDER BY created_at DESC LIMIT 1`,
+      email,
+      purpose,
+    );
+    if (last) {
+      const waitMs = RESEND_MIN_MS - (nowMs - new Date(last.created_at).getTime());
+      if (waitMs > 0) {
+        return {
+          ok: false,
+          error: 'code_resend_too_soon',
+          retry_after_seconds: Math.ceil(waitMs / 1000),
+        };
+      }
+    }
+    const oneHourAgo = new Date(nowMs - 60 * 60 * 1000).toISOString();
+    const counted = await db.get(
+      `SELECT COUNT(*)::int AS n FROM email_verification_codes
+       WHERE email = $1 AND purpose = $2 AND created_at >= $3`,
+      email,
+      purpose,
+      oneHourAgo,
+    );
+    if (counted && counted.n >= MAX_CODES_PER_HOUR) {
+      return { ok: false, error: 'code_rate_limited' };
+    }
+    await db.run(
+      `UPDATE email_verification_codes SET used_at = $1
+       WHERE email = $2 AND purpose = $3 AND used_at IS NULL`,
+      nowIso,
+      email,
+      purpose,
+    );
+    await db.run(
+      `INSERT INTO email_verification_codes
+         (email, purpose, code_hash, expires_at, attempts, used_at, created_at)
+       VALUES ($1, $2, $3, $4, 0, NULL, $5)`,
+      email,
+      purpose,
+      codeHash,
+      expiresAt,
+      nowIso,
+    );
+    return { ok: true };
+  });
+  if (!issued.ok) return issued;
 
   const settings = await getEmailSettings();
   const viaBrevo = Boolean(settings.brevo_api_key);
-  // Transport JSON (dev local, EMAIL_TEST_TRANSPORT=json) : l'envoi
-  // ne touche aucun serveur, aucune adresse ni clé n'est requise.
   const configured =
     process.env.EMAIL_TEST_TRANSPORT === 'json' ||
     (viaBrevo
       ? Boolean(settings.smtp_user)
       : Boolean(settings.smtp_user && settings.smtp_app_password));
   if (!configured) {
-    // Aucun e-mail ne peut partir : on retire le code généré.
     await run(
       `DELETE FROM email_verification_codes
        WHERE email = $1 AND purpose = $2 AND code_hash = $3`,
@@ -223,33 +226,39 @@ export async function verifyCode(email, purpose, code) {
 
   if (row.expires_at <= nowIso) {
     await run(
-      'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2',
+      'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',
       nowIso,
       row.id,
     );
     return { ok: false, error: 'code_expired' };
   }
 
-  if (row.attempts >= CODE_MAX_ATTEMPTS) {
+  // Audit : réserver l'essai ATOMIQUEMENT avant de comparer —
+  // des essais concurrents ne peuvent plus dépasser le plafond,
+  // et un code correct ne peut être consommé qu'une fois
+  // (UPDATE conditionnel ci-dessous).
+  const claimed = await run(
+    `UPDATE email_verification_codes SET attempts = attempts + 1
+     WHERE id = $1 AND used_at IS NULL AND attempts < $2
+     RETURNING attempts`,
+    row.id,
+    CODE_MAX_ATTEMPTS,
+  );
+  if (claimed.rows.length === 0) {
     await run(
-      'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2',
+      'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',
       nowIso,
       row.id,
     );
     return { ok: false, error: 'code_too_many_attempts' };
   }
+  const attempts = claimed.rows[0].attempts;
 
   const candidate = String(code || '').trim();
   if (!/^\d{6}$/.test(candidate) || !timingSafeEqualHex(hashCode(candidate), row.code_hash)) {
-    const attempts = row.attempts + 1;
-    await run(
-      'UPDATE email_verification_codes SET attempts = $1 WHERE id = $2',
-      attempts,
-      row.id,
-    );
     if (attempts >= CODE_MAX_ATTEMPTS) {
       await run(
-        'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2',
+        'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',
         nowIso,
         row.id,
       );
@@ -258,10 +267,11 @@ export async function verifyCode(email, purpose, code) {
     return { ok: false, error: 'invalid_code' };
   }
 
-  await run(
-    'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2',
+  const consumed = await run(
+    'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL RETURNING id',
     nowIso,
     row.id,
   );
+  if (consumed.rows.length === 0) return { ok: false, error: 'invalid_code' };
   return { ok: true };
 }

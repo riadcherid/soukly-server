@@ -62,6 +62,49 @@ const upload = multer({
 // 5 Mo max). Le fichier arrive dans `req.file`.
 export const photoUpload = upload;
 
+/// Vérifie les octets magiques réels du fichier (audit : avant,
+/// seul le type MIME DÉCLARÉ par le client était cru — un fichier
+/// quelconque renommé en image était stocké et servi).
+export function hasValidImageMagic(buffer, mimeType) {
+  if (!buffer || buffer.length < 12) return false;
+  if (mimeType === 'image/jpeg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e &&
+      buffer[3] === 0x47 && buffer[4] === 0x0d && buffer[5] === 0x0a &&
+      buffer[6] === 0x1a && buffer[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.toString('ascii', 0, 4) === 'RIFF' &&
+      buffer.toString('ascii', 8, 12) === 'WEBP'
+    );
+  }
+  return false;
+}
+
+/// Lit l'en-tête du fichier uploadé et vérifie sa signature.
+/// Fichier invalide = supprimé du disque, renvoie false.
+export function validateUploadedPhoto(file) {
+  if (!file) return false;
+  try {
+    const fd = fs.openSync(file.path, 'r');
+    const header = Buffer.alloc(16);
+    const read = fs.readSync(fd, header, 0, 16, 0);
+    fs.closeSync(fd);
+    if (hasValidImageMagic(header.subarray(0, read), file.mimetype)) {
+      return true;
+    }
+  } catch {
+    // illisible = invalide
+  }
+  fs.unlink(file.path, () => {});
+  return false;
+}
+
 // Traduction d'une erreur d'upload en réponse HTTP JSON.
 export function photoUploadError(err) {
   if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
@@ -89,6 +132,9 @@ uploadRouter.post('/upload-photo', requireAdmin, (req, res) => {
     }
     if (!req.file) {
       return res.status(400).json({ ok: false, error: 'photo_required' });
+    }
+    if (!validateUploadedPhoto(req.file)) {
+      return res.status(400).json({ ok: false, error: 'invalid_file_type' });
     }
     return res.status(201).json({
       ok: true,
@@ -124,6 +170,8 @@ imagesRouter.get('/:key', (req, res) => {
     return res.status(404).json({ ok: false, error: 'image_not_found' });
   }
   res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', 'inline');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   return res.sendFile(filePath);
 });

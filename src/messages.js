@@ -132,9 +132,17 @@ messagesRouter.get('/orders/:id/messages', requireAnyAuth, async (req, res) => {
   if (party.type === 'courier' && order.courier_id !== party.id) {
     return res.status(404).json({ ok: false, error: 'order_not_found' });
   }
+  // Le commerce n'est pas partie à la conversation client-livreur.
+  if (party.type === 'merchant') {
+    return res.status(404).json({ ok: false, error: 'order_not_found' });
+  }
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
   const rows = await all(
-    'SELECT * FROM order_messages WHERE order_id = $1 ORDER BY id',
+    'SELECT * FROM order_messages WHERE order_id = $1 ORDER BY id LIMIT $2 OFFSET $3',
     id,
+    limit,
+    offset,
   );
   return res.json({ ok: true, messages: rows.map(publicMessage) });
 });

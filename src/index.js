@@ -13,6 +13,7 @@ import { notificationsRouter } from './notifications.js';
 import { googleRouter } from './google.js';
 import { imagesRouter, uploadRouter } from './photos.js';
 import { quoteFees } from './fees.js';
+import { rateLimit } from './rate-limit.js';
 import { PRIVACY_HTML } from './privacy.js';
 import { addressRouter } from './address.js';
 import { reportsRouter } from './reports.js';
@@ -40,6 +41,16 @@ await syncCatalogCategories();
 await syncReceiptProducts();
 
 const app = express();
+// Derrière le proxy Render (une seule couche) : req.ip = IP réelle
+// du client, nécessaire au rate limiting par IP.
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 app.use(express.json({ limit: '2mb' }));
 
 // CORS (v0.7.16) : le futur site web public (page statique hébergée
@@ -57,7 +68,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.8.1' });
+  res.json({ ok: true, service: 'soukly-server', version: '0.8.2' });
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).
@@ -83,7 +94,7 @@ app.use('/api/admin', adminAccountsRouter);
 app.use('/api/images', imagesRouter);
 app.use('/api', googleRouter);
 
-app.post('/api/fees/quote', (req, res) => {
+app.post('/api/fees/quote', rateLimit({ max: 120 }), (req, res) => {
   const { postal_code, mode } = req.body || {};
   if (mode !== 'livraison' && mode !== 'cueillette') {
     return res.status(400).json({ ok: false, error: 'mode_invalid' });
@@ -98,8 +109,14 @@ app.use('/api', (req, res) => {
 
 // Gestionnaire d'erreurs — jamais de trace brute au client.
 app.use((err, req, res, next) => {
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ ok: false, error: 'json_invalid' });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ ok: false, error: 'body_too_large' });
+  }
   console.error(err);
-  res.status(500).json({ ok: false, error: 'internal_error' });
+  return res.status(500).json({ ok: false, error: 'internal_error' });
 });
 
 const PORT = Number(process.env.PORT || 3000);

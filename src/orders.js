@@ -4,6 +4,7 @@
 // Prix en cents, poids en grammes. Le total estimé est calculé à la
 // commande ; le total final est fixé par la pesée réelle à la collecte.
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { all, get, run, transaction } from './db.js';
 import { requireAuth } from './auth.js';
 import { requireAdmin } from './admin.js';
@@ -36,6 +37,105 @@ export function validatePaymentMethod(body) {
     return { error: 'payment_method_invalid' };
   }
   return { payment_method: method };
+}
+
+// --- Idempotence création de commande (audit 2026-12-27) ---
+// Le client peut envoyer `Idempotency-Key` (en-tête) ou
+// `idempotency_key` (corps) : un double tap / une reprise réseau
+// avec la même clé renvoie LA commande déjà créée (200) au lieu
+// d'en créer une deuxième ; même clé + corps différent = 409.
+// Sans clé, comportement historique inchangé. Contrainte unique
+// partielle (customer_id, idempotency_key) en base (schema.sql).
+export function normalizeIdempotencyKey(value) {
+  const key = String(value || '').trim();
+  if (!key) return null;
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) return undefined;
+  return key;
+}
+
+/// Empreinte canonique du corps pertinent, pour détecter la même
+/// clé réutilisée avec une autre commande.
+export function orderPayloadHash(body) {
+  const relevant = {
+    mode: body?.mode ?? null,
+    payment_method: body?.payment_method ?? null,
+    postal_code: body?.postal_code ?? null,
+    address: body?.address ?? null,
+    phone: body?.phone ?? null,
+    note: body?.note ?? null,
+    tip_cents: body?.tip_cents ?? null,
+    latitude: body?.latitude ?? null,
+    longitude: body?.longitude ?? null,
+    items: Array.isArray(body?.items)
+      ? body.items.map((it) => ({
+          product_id: it?.product_id ?? null,
+          quantity: it?.quantity ?? null,
+          weight_grams: it?.weight_grams ?? null,
+        }))
+      : null,
+  };
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(relevant))
+    .digest('hex');
+}
+
+/// Bornes d'entrée de création (audit) : quantités, pourboire,
+/// textes. Renvoie le code d'erreur ou null.
+export const ORDER_LIMITS = {
+  maxItems: 100,
+  maxQuantityPerLine: 999,
+  maxTipCents: 100000,
+  maxAddressLength: 300,
+  maxNoteLength: 500,
+};
+
+export function validateOrderBounds(body) {
+  if (!Array.isArray(body?.items) || body.items.length === 0) {
+    return 'items_required';
+  }
+  if (body.items.length > ORDER_LIMITS.maxItems) return 'too_many_items';
+  const tip = Number(body.tip_cents ?? 0);
+  if (!Number.isFinite(tip) || tip < 0 || tip > ORDER_LIMITS.maxTipCents) {
+    return 'tip_invalid';
+  }
+  if (String(body.address || '').trim().length > ORDER_LIMITS.maxAddressLength) {
+    return 'address_too_long';
+  }
+  if (String(body.note || '').trim().length > ORDER_LIMITS.maxNoteLength) {
+    return 'note_too_long';
+  }
+  const phoneDigits = String(body.phone || '').replace(/\D/g, '');
+  if (phoneDigits && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
+    return 'phone_invalid';
+  }
+  return null;
+}
+
+/// Regroupe les lignes par commande (listes sans N+1).
+export function groupItemsByOrder(items) {
+  const byOrder = new Map();
+  for (const item of items || []) {
+    const list = byOrder.get(item.order_id) || [];
+    list.push(item);
+    byOrder.set(item.order_id, list);
+  }
+  return byOrder;
+}
+
+/// Sérialise une liste de commandes avec leurs articles en UNE
+/// requête articles (au lieu d'une par commande).
+export async function serializeOrdersWithItems(orderRows, options = {}) {
+  if (!orderRows || orderRows.length === 0) return [];
+  const ids = orderRows.map((o) => o.id);
+  const items = await all(
+    'SELECT * FROM order_items WHERE order_id = ANY($1) ORDER BY order_id, id',
+    ids,
+  );
+  const byOrder = groupItemsByOrder(items);
+  return orderRows.map((row) =>
+    publicOrder(row, byOrder.get(row.id) || [], options),
+  );
 }
 
 /// Commission Soukly figée sur la commande : pct du commerce au
@@ -336,6 +436,35 @@ export const ordersRouter = Router();
 // commission envoyé par le client est ignoré.
 ordersRouter.post('/orders', requireAuth, async (req, res) => {
   const body = req.body || {};
+  // Idempotence : clé facultative (en-tête ou corps).
+  const idempotencyKey = normalizeIdempotencyKey(
+    req.headers['idempotency-key'] || body.idempotency_key,
+  );
+  if (idempotencyKey === undefined) {
+    return res.status(400).json({ ok: false, error: 'idempotency_key_invalid' });
+  }
+  const payloadHash = idempotencyKey ? orderPayloadHash(body) : null;
+  if (idempotencyKey) {
+    const existing = await get(
+      'SELECT id, idempotency_payload_hash FROM orders WHERE customer_id = $1 AND idempotency_key = $2',
+      req.customer.id,
+      idempotencyKey,
+    );
+    if (existing) {
+      if (existing.idempotency_payload_hash !== payloadHash) {
+        return res.status(409).json({ ok: false, error: 'idempotency_conflict' });
+      }
+      const full = await loadOrderWithItems(existing.id, {
+        includeHandoverCode: true,
+        includeCommission: true,
+      });
+      return res.status(200).json({ ok: true, order: full, idempotent_replay: true });
+    }
+  }
+  const boundsError = validateOrderBounds(body);
+  if (boundsError) {
+    return res.status(400).json({ ok: false, error: boundsError });
+  }
   const mode = body.mode;
   if (mode !== 'livraison' && mode !== 'cueillette') {
     return res.status(400).json({ ok: false, error: 'mode_invalid' });
@@ -360,11 +489,19 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'items_required' });
   }
 
-  // Validation des articles et calcul des lignes.
+  // Validation des articles et calcul des lignes. Produits chargés
+  // en UNE requête (audit : avant, une requête par article).
+  const productIds = [
+    ...new Set(items.map((it) => Number(it?.product_id)).filter((n) => Number.isInteger(n) && n > 0)),
+  ];
+  const productRows = productIds.length
+    ? await all('SELECT * FROM products WHERE id = ANY($1)', productIds)
+    : [];
+  const productsById = new Map(productRows.map((row) => [row.id, row]));
   const lines = [];
   for (const item of items) {
     const product_id = Number(item?.product_id);
-    const product = await get('SELECT * FROM products WHERE id = $1', product_id);
+    const product = productsById.get(product_id);
     if (!product) {
       return res.status(400).json({ ok: false, error: 'product_not_found', product_id });
     }
@@ -387,7 +524,11 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
       line_total = Math.round((weight_grams * product.price_cents) / 1000);
     } else {
       quantity = Math.floor(Number(item?.quantity) || 1);
-      if (!Number.isInteger(quantity) || quantity < 1) {
+      if (
+        !Number.isInteger(quantity) ||
+        quantity < 1 ||
+        quantity > ORDER_LIMITS.maxQuantityPerLine
+      ) {
         return res.status(400).json({ ok: false, error: 'quantity_invalid', product_id });
       }
       line_total = quantity * product.price_cents;
@@ -527,7 +668,9 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
   const total = itemsTotal + fees.delivery_fee_cents + fees.service_fee_cents + tip + taxes.tps_cents + taxes.tvq_cents + deposit;
   const now = new Date().toISOString();
 
-  const order = await transaction(async (db) => {
+  let order;
+  try {
+    order = await transaction(async (db) => {
     const deliveryCode = await generateDeliveryCode(db);
     // Code de remise à 4 chiffres (v0.7.14) : unique entre les
     // commandes en cours, comme le code à 6 chiffres.
@@ -547,10 +690,11 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
           tvq_cents, deposit_cents, estimated_total_cents, total_cents,
           delivery_zone, delivery_code, daily_number, handover_code,
           merchant_id, payment_method, commission_pct, commission_cents,
-          delivery_distance_km, created_at, updated_at)
+          delivery_distance_km, idempotency_key, idempotency_payload_hash,
+          created_at, updated_at)
        VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10, $11,
                $12, $13, $13, $14, $15, $16, $17, $18, $19, $20, $21,
-               $22, $23, $23)
+               $22, $24, $25, $23, $23)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -561,7 +705,7 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
       taxes.tps_cents, taxes.tvq_cents, deposit,
       total, fees.delivery_zone, deliveryCode, dailyNumber, handoverCode,
       merchantId, payment.payment_method, commissionPct, commissionCents,
-      deliveryDistanceKm, now,
+      deliveryDistanceKm, now, idempotencyKey, payloadHash,
     );
     const created = result.rows[0];
     for (const l of lines) {
@@ -574,8 +718,30 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
         l.unit_price_cents, l.line_total_cents, l.purchasePriceCents,
       );
     }
-    return created;
-  });
+      return created;
+    });
+  } catch (err) {
+    // Course idempotence : la contrainte unique a tranché, on
+    // renvoie la commande gagnante (ou 409 si corps différent).
+    if (err.code === '23505' && idempotencyKey) {
+      const existing = await get(
+        'SELECT id, idempotency_payload_hash FROM orders WHERE customer_id = $1 AND idempotency_key = $2',
+        req.customer.id,
+        idempotencyKey,
+      );
+      if (existing && existing.idempotency_payload_hash === payloadHash) {
+        const full = await loadOrderWithItems(existing.id, {
+          includeHandoverCode: true,
+          includeCommission: true,
+        });
+        return res.status(200).json({ ok: true, order: full, idempotent_replay: true });
+      }
+      if (existing) {
+        return res.status(409).json({ ok: false, error: 'idempotency_conflict' });
+      }
+    }
+    throw err;
+  }
 
   const full = await loadOrderWithItems(order.id, { includeHandoverCode: true, includeCommission: true });
   // Nouvelle commande : l'admin reçoit une notification push
@@ -588,6 +754,9 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
 
 // GET /api/orders/mine — commandes du client connecté.
 ordersRouter.get('/orders/mine', requireAuth, async (req, res) => {
+  // Pagination (audit) : ?limit= défaut 100, max 200 ; ?offset=.
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
   const orders = await all(
     `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
             COALESCE(c.email, c.google_email) AS customer_email,
@@ -596,18 +765,16 @@ ordersRouter.get('/orders/mine', requireAuth, async (req, res) => {
      LEFT JOIN customers c ON c.id = o.customer_id
      LEFT JOIN couriers cr ON cr.id = o.courier_id
      LEFT JOIN merchants m ON m.id = o.merchant_id
-     WHERE o.customer_id = $1 ORDER BY o.id DESC`,
+     WHERE o.customer_id = $1 ORDER BY o.id DESC LIMIT $2 OFFSET $3`,
     req.customer.id,
+    limit,
+    offset,
   );
-  const out = [];
-  for (const order of orders) {
-    const items = await all(
-      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
-      order.id,
-    );
-    out.push(publicOrder(order, items, { includeHandoverCode: true, includeCommission: true }));
-  }
-  return res.json({ ok: true, orders: out });
+  const out = await serializeOrdersWithItems(orders, {
+    includeHandoverCode: true,
+    includeCommission: true,
+  });
+  return res.json({ ok: true, orders: out, limit, offset });
 });
 
 // --- Étape 2 : commandes du commerce connecté ---
@@ -650,14 +817,9 @@ ordersRouter.get('/merchants/me/orders', requireMerchant, async (req, res) => {
          ORDER BY o.id DESC LIMIT $2`,
         req.merchant.id, limit,
       );
-  const out = [];
-  for (const order of orders) {
-    const items = await all(
-      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
-      order.id,
-    );
-    out.push(publicOrder(order, items, { includeCommission: true }));
-  }
+  const out = await serializeOrdersWithItems(orders, {
+    includeCommission: true,
+  });
   return res.json({ ok: true, orders: out });
 });
 
@@ -748,14 +910,10 @@ ordersRouter.get('/orders', requireAdmin, async (req, res) => {
          ORDER BY o.id DESC LIMIT $1`,
         limit,
       );
-  const out = [];
-  for (const order of orders) {
-    const items = await all(
-      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
-      order.id,
-    );
-    out.push(publicOrder(order, items, { includeHandoverCode: true, includeCommission: true }));
-  }
+  const out = await serializeOrdersWithItems(orders, {
+    includeHandoverCode: true,
+    includeCommission: true,
+  });
   return res.json({ ok: true, orders: out });
 });
 
@@ -782,10 +940,14 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
   const finalTotal = status === 'terminee' && order.final_total_cents == null
     ? order.total_cents
     : order.final_total_cents;
-  await run(
-    'UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3 WHERE id = $4',
-    status, finalTotal, now, id,
+  const updated = await run(
+    `UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3
+     WHERE id = $4 AND status = $5 RETURNING id`,
+    status, finalTotal, now, id, order.status,
   );
+  if (updated.rows.length === 0) {
+    return res.status(409).json({ ok: false, error: 'transition_invalid' });
+  }
   // Commande terminée : envoi du reçu par e-mail au client (une seule
   // fois). Asynchrone : un échec d'envoi ne bloque pas le changement
   // de statut, il est seulement journalisé (voir email.js).
@@ -819,8 +981,14 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
     return res.status(409).json({ ok: false, error: 'order_closed' });
   }
   if (courierId != null) {
-    const courier = await get('SELECT id FROM couriers WHERE id = $1', courierId);
+    const courier = await get(
+      'SELECT id, status FROM couriers WHERE id = $1',
+      courierId,
+    );
     if (!courier) return res.status(404).json({ ok: false, error: 'courier_not_found' });
+    if (courier.status && courier.status !== 'approuve') {
+      return res.status(409).json({ ok: false, error: 'courier_not_approved' });
+    }
   }
   await run(
     'UPDATE orders SET courier_id = $1, updated_at = $2 WHERE id = $3',

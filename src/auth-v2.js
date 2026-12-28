@@ -35,7 +35,9 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { all, get, run } from './db.js';
+import { all, get, run, transaction } from './db.js';
+import { rateLimit } from './rate-limit.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import {
   buildSecurityNotificationEmail,
   buildVerificationCodeEmail,
@@ -66,8 +68,8 @@ import {
 } from './merchants.js';
 import { publicCourier, signCourierToken } from './courier.js';
 import { adminEnvConfigured, getSetting, requireAdmin } from './admin.js';
+import { notifyAccountDecision } from './notifications.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 
 export const PASSWORD_MIN_LENGTH = 12;
 export const AUTH_ROLES = ['client', 'merchant', 'courier'];
@@ -401,72 +403,76 @@ async function issueAuthCode({ channel, purpose, role, accountId, destination })
   const now = new Date();
   const nowMs = now.getTime();
   const nowIso = now.toISOString();
-
-  const last = await get(
-    `SELECT created_at FROM auth_verification_codes
-     WHERE destination = $1 AND purpose = $2 AND channel = $3
-     ORDER BY created_at DESC LIMIT 1`,
-    destination,
-    purpose,
-    channel,
-  );
-  if (last) {
-    const waitMs = RESEND_MIN_MS - (nowMs - new Date(last.created_at).getTime());
-    if (waitMs > 0) {
-      return {
-        ok: false,
-        error: 'code_resend_too_soon',
-        retry_after_seconds: Math.ceil(waitMs / 1000),
-      };
-    }
-  }
-  const oneHourAgo = new Date(nowMs - 60 * 60 * 1000).toISOString();
-  const counted = await get(
-    `SELECT COUNT(*)::int AS n FROM auth_verification_codes
-     WHERE destination = $1 AND purpose = $2 AND channel = $3
-       AND created_at >= $4`,
-    destination,
-    purpose,
-    channel,
-    oneHourAgo,
-  );
-  if (counted && counted.n >= MAX_CODES_PER_HOUR) {
-    return { ok: false, error: 'code_rate_limited' };
-  }
-
-  // Invalide les anciens codes du même compte + but + canal, même
-  // si la destination a changé (ex. deux demandes de changement
-  // de courriel : seul le dernier code vaut).
-  await run(
-    `UPDATE auth_verification_codes SET used_at = $1
-     WHERE purpose = $2 AND channel = $3 AND used_at IS NULL
-       AND role IS NOT DISTINCT FROM $4
-       AND account_id IS NOT DISTINCT FROM $5`,
-    nowIso,
-    purpose,
-    channel,
-    role || null,
-    accountId ?? null,
-  );
-
   const code = String(crypto.randomInt(100000, 1000000));
-  const result = await run(
-    `INSERT INTO auth_verification_codes
-       (channel, purpose, role, account_id, destination, destination_hash,
-        code_hash, expires_at, attempts, used_at, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NULL, $9)
-     RETURNING id`,
-    channel,
-    purpose,
-    role || null,
-    accountId ?? null,
-    destination,
-    hashCode(destination),
-    hashCode(code),
-    new Date(nowMs + CODE_TTL_MS).toISOString(),
-    nowIso,
-  );
-  return { ok: true, code, id: result.rows[0].id };
+
+  // Audit : limites + invalidation + insertion dans UNE transaction
+  // verrouillée par canal+but+destination (advisory lock) — pas de
+  // contournement concurrent du renvoi 60 s / plafond 5 par heure.
+  return transaction(async (db) => {
+    await db.run(
+      'SELECT pg_advisory_xact_lock(hashtext($1))',
+      `auth-code:${channel}:${purpose}:${destination}`,
+    );
+    const last = await db.get(
+      `SELECT created_at FROM auth_verification_codes
+       WHERE destination = $1 AND purpose = $2 AND channel = $3
+       ORDER BY created_at DESC LIMIT 1`,
+      destination,
+      purpose,
+      channel,
+    );
+    if (last) {
+      const waitMs = RESEND_MIN_MS - (nowMs - new Date(last.created_at).getTime());
+      if (waitMs > 0) {
+        return {
+          ok: false,
+          error: 'code_resend_too_soon',
+          retry_after_seconds: Math.ceil(waitMs / 1000),
+        };
+      }
+    }
+    const oneHourAgo = new Date(nowMs - 60 * 60 * 1000).toISOString();
+    const counted = await db.get(
+      `SELECT COUNT(*)::int AS n FROM auth_verification_codes
+       WHERE destination = $1 AND purpose = $2 AND channel = $3
+         AND created_at >= $4`,
+      destination,
+      purpose,
+      channel,
+      oneHourAgo,
+    );
+    if (counted && counted.n >= MAX_CODES_PER_HOUR) {
+      return { ok: false, error: 'code_rate_limited' };
+    }
+    await db.run(
+      `UPDATE auth_verification_codes SET used_at = $1
+       WHERE purpose = $2 AND channel = $3 AND used_at IS NULL
+         AND role IS NOT DISTINCT FROM $4
+         AND account_id IS NOT DISTINCT FROM $5`,
+      nowIso,
+      purpose,
+      channel,
+      role || null,
+      accountId ?? null,
+    );
+    const result = await db.run(
+      `INSERT INTO auth_verification_codes
+         (channel, purpose, role, account_id, destination, destination_hash,
+          code_hash, expires_at, attempts, used_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NULL, $9)
+       RETURNING id`,
+      channel,
+      purpose,
+      role || null,
+      accountId ?? null,
+      destination,
+      hashCode(destination),
+      hashCode(code),
+      new Date(nowMs + CODE_TTL_MS).toISOString(),
+      nowIso,
+    );
+    return { ok: true, code, id: result.rows[0].id };
+  });
 }
 
 /// Vérifie un code émis par issueAuthCode. Mêmes erreurs que
@@ -497,35 +503,39 @@ async function verifyAuthCode({ channel, purpose, role, accountId, destination, 
 
   if (row.expires_at <= nowIso) {
     await run(
-      'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2',
+      'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',
       nowIso,
       row.id,
     );
     return { ok: false, error: 'code_expired' };
   }
-  if (row.attempts >= CODE_MAX_ATTEMPTS) {
+
+  // Audit : essai réservé atomiquement (voir verification.js).
+  const claimed = await run(
+    `UPDATE auth_verification_codes SET attempts = attempts + 1
+     WHERE id = $1 AND used_at IS NULL AND attempts < $2
+     RETURNING attempts`,
+    row.id,
+    CODE_MAX_ATTEMPTS,
+  );
+  if (claimed.rows.length === 0) {
     await run(
-      'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2',
+      'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',
       nowIso,
       row.id,
     );
     return { ok: false, error: 'code_too_many_attempts' };
   }
+  const attempts = claimed.rows[0].attempts;
 
   const candidate = String(code || '').trim();
   if (
     !/^\d{6}$/.test(candidate) ||
     !timingSafeEqualHex(hashCode(candidate), row.code_hash)
   ) {
-    const attempts = row.attempts + 1;
-    await run(
-      'UPDATE auth_verification_codes SET attempts = $1 WHERE id = $2',
-      attempts,
-      row.id,
-    );
     if (attempts >= CODE_MAX_ATTEMPTS) {
       await run(
-        'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2',
+        'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',
         nowIso,
         row.id,
       );
@@ -534,12 +544,25 @@ async function verifyAuthCode({ channel, purpose, role, accountId, destination, 
     return { ok: false, error: 'invalid_code' };
   }
 
-  await run(
-    'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2',
+  const consumed = await run(
+    'UPDATE auth_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL RETURNING id',
     nowIso,
     row.id,
   );
+  if (consumed.rows.length === 0) return { ok: false, error: 'invalid_code' };
   return { ok: true, destination: row.destination };
+}
+
+/// Décision pure sur l'état d'un code (testable sans base) :
+/// mêmes règles que verifyAuthCode/verifyCode — expiré, plafond
+/// d'essais, format. Renvoie le code d'erreur ou null si l'essai
+/// peut procéder à la comparaison du hash.
+export function verificationCodeStateError(row, nowIso = new Date().toISOString()) {
+  if (!row) return 'invalid_code';
+  if (row.used_at) return 'invalid_code';
+  if (row.expires_at <= nowIso) return 'code_expired';
+  if ((row.attempts ?? 0) >= CODE_MAX_ATTEMPTS) return 'code_too_many_attempts';
+  return null;
 }
 
 function codeErrorResponse(res, result) {
@@ -652,7 +675,7 @@ function signVerificationToken(role, accountId) {
 /// Résout un verification_token → { role, account } ou null.
 async function resolveVerificationToken(token) {
   try {
-    const payload = jwt.verify(String(token || ''), JWT_SECRET);
+    const payload = jwt.verify(String(token || ''), JWT_SECRET, JWT_VERIFY_OPTIONS);
     if (payload.purpose !== 'verification' ||
         !AUTH_ROLES.includes(payload.role)) {
       return null;
@@ -708,7 +731,7 @@ export const authV2Router = Router();
 // verification_token pour les étapes suivantes. Commerce :
 // statut en_attente (approbation admin en plus) ; livreur : idem.
 // Commission commerce par défaut 12 % (défaut de la table).
-authV2Router.post('/auth/v2/register', async (req, res) => {
+authV2Router.post('/auth/v2/register', rateLimit({ max: 20 }), async (req, res) => {
   const { error, fields } = validateV2Registration(req.body);
   if (error) return fail(res, 400, error);
 
@@ -845,7 +868,7 @@ async function verificationContext(req, res) {
 }
 
 // POST /api/auth/v2/verify-email { verification_token, code }
-authV2Router.post('/auth/v2/verify-email', async (req, res) => {
+authV2Router.post('/auth/v2/verify-email', rateLimit({ max: 30 }), async (req, res) => {
   const ctx = await verificationContext(req, res);
   if (!ctx) return;
   const { role, account } = ctx;
@@ -873,7 +896,7 @@ authV2Router.post('/auth/v2/verify-email', async (req, res) => {
 });
 
 // POST /api/auth/v2/resend-email { verification_token }
-authV2Router.post('/auth/v2/resend-email', async (req, res) => {
+authV2Router.post('/auth/v2/resend-email', rateLimit({ max: 20 }), async (req, res) => {
   const ctx = await verificationContext(req, res);
   if (!ctx) return;
   const { role, account } = ctx;
@@ -897,7 +920,7 @@ authV2Router.post('/auth/v2/resend-email', async (req, res) => {
 // POST /api/auth/v2/send-phone-code { verification_token } —
 // 503 sms_not_configured tant qu'aucun fournisseur SMS n'est
 // configuré (aucun faux code).
-authV2Router.post('/auth/v2/send-phone-code', async (req, res) => {
+authV2Router.post('/auth/v2/send-phone-code', rateLimit({ max: 20 }), async (req, res) => {
   const ctx = await verificationContext(req, res);
   if (!ctx) return;
   const { role, account } = ctx;
@@ -919,7 +942,7 @@ authV2Router.post('/auth/v2/send-phone-code', async (req, res) => {
 });
 
 // POST /api/auth/v2/verify-phone { verification_token, code }
-authV2Router.post('/auth/v2/verify-phone', async (req, res) => {
+authV2Router.post('/auth/v2/verify-phone', rateLimit({ max: 30 }), async (req, res) => {
   const ctx = await verificationContext(req, res);
   if (!ctx) return;
   const { role, account } = ctx;
@@ -950,7 +973,7 @@ authV2Router.post('/auth/v2/verify-phone', async (req, res) => {
 // corriger le numéro AVANT validation (après validation, passer
 // par le profil : /auth/me/change-phone). N'envoie pas de code :
 // l'appli enchaîne avec send-phone-code.
-authV2Router.post('/auth/v2/change-phone', async (req, res) => {
+authV2Router.post('/auth/v2/change-phone', rateLimit({ max: 20 }), async (req, res) => {
   const ctx = await verificationContext(req, res);
   if (!ctx) return;
   const { role, account } = ctx;
@@ -1002,7 +1025,7 @@ function signRoleToken(role, account, rememberMe) {
 // Erreur générique si courriel/mot de passe faux ; compte en
 // attente de vérification = 403 + verification_token + needs ;
 // commerce/livreur non approuvé = 403 dédié ; suspendu = 403.
-authV2Router.post('/auth/v2/login', async (req, res) => {
+authV2Router.post('/auth/v2/login', rateLimit({ max: 30 }), async (req, res) => {
   const role = String(req.body?.role || '').trim();
   if (!AUTH_ROLES.includes(role)) return fail(res, 400, 'role_invalid');
   const email = normalizeEmail(req.body?.email);
@@ -1099,7 +1122,7 @@ export { adminEnvConfigured };
 
 // POST /api/auth/v2/admin/login { email, password } — mot de passe
 // bon = code MFA envoyé à ADMIN_EMAIL, pas encore de jeton.
-authV2Router.post('/auth/v2/admin/login', async (req, res) => {
+authV2Router.post('/auth/v2/admin/login', rateLimit({ max: 20 }), async (req, res) => {
   const config = await adminAuthConfig();
   if (!config) return fail(res, 503, 'admin_not_configured');
   const email = normalizeEmail(req.body?.email);
@@ -1137,10 +1160,10 @@ authV2Router.post('/auth/v2/admin/login', async (req, res) => {
 // POST /api/auth/v2/admin/verify { verification_token, code } —
 // code MFA bon = jeton JWT admin 12 h (accepté par requireAdmin
 // en plus de l'ancien ADMIN_TOKEN).
-authV2Router.post('/auth/v2/admin/verify', async (req, res) => {
+authV2Router.post('/auth/v2/admin/verify', rateLimit({ max: 30 }), async (req, res) => {
   let payload;
   try {
-    payload = jwt.verify(String(req.body?.verification_token || ''), JWT_SECRET);
+    payload = jwt.verify(String(req.body?.verification_token || ''), JWT_SECRET, JWT_VERIFY_OPTIONS);
   } catch {
     return fail(res, 401, 'verification_token_invalid');
   }
@@ -1191,7 +1214,7 @@ export function passwordResetOutcomeMetadata(result) {
 // comptes livreurs créés par l'admin avec un nom d'utilisateur
 // seulement ont `email = NULL` : aucun code ne peut partir tant
 // qu'un courriel n'est pas attaché au compte (PATCH admin).
-authV2Router.post('/auth/v2/forgot-password', async (req, res) => {
+authV2Router.post('/auth/v2/forgot-password', rateLimit({ max: 20 }), async (req, res) => {
   const role = String(req.body?.role || '').trim();
   if (!AUTH_ROLES.includes(role)) return fail(res, 400, 'role_invalid');
   const email = normalizeEmail(req.body?.email);
@@ -1238,7 +1261,7 @@ authV2Router.post('/auth/v2/forgot-password', async (req, res) => {
 // { role, email, code, password, password_confirmation } —
 // nouveau mot de passe 12+, toutes les sessions invalidées
 // (session_version++), notification de sécurité par courriel.
-authV2Router.post('/auth/v2/reset-password', async (req, res) => {
+authV2Router.post('/auth/v2/reset-password', rateLimit({ max: 30 }), async (req, res) => {
   const role = String(req.body?.role || '').trim();
   if (!AUTH_ROLES.includes(role)) return fail(res, 400, 'role_invalid');
   const email = normalizeEmail(req.body?.email);
@@ -1558,6 +1581,9 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
         ? 'account_reactivated'
         : 'status_changed';
     await logSecurityEvent(role, id, event, status ? { status } : {});
+    if (status && status !== account.status) {
+      notifyAccountDecision('merchant', id, status).catch(() => {});
+    }
     return res.json({
       ok: true,
       account: adminAccountSummary(role, updated),
@@ -1588,6 +1614,9 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
         ? 'account_reactivated'
         : 'status_changed';
     await logSecurityEvent(role, id, event, { status: nextStatus });
+    if (nextStatus !== (account.status || 'approuve')) {
+      notifyAccountDecision('courier', id, nextStatus).catch(() => {});
+    }
     return res.json({
       ok: true,
       account: adminAccountSummary(role, updated),

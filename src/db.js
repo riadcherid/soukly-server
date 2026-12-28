@@ -13,7 +13,12 @@ export const DATABASE_URL =
   process.env.DATABASE_URL ||
   'postgres://soukly:soukly-dev-only@localhost:5432/soukly';
 
-const pool = new pg.Pool({ connectionString: DATABASE_URL });
+const pool = new pg.Pool({
+  connectionString: DATABASE_URL,
+  max: 10,
+  connectionTimeoutMillis: 10000,
+  idleTimeoutMillis: 30000,
+});
 
 pool.on('error', (err) => {
   console.error('[db] erreur inattendue du pool Postgres :', err.message);

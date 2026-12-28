@@ -641,3 +641,35 @@ BEGIN
     VALUES ('auth_v22_grandfather', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
   END IF;
 END $$;
+
+-- Audit backend 2026-12-27 (idempotentes, rejouées à chaque démarrage) :
+-- 1) Idempotence de création de commande : clé fournie par le client
+--    (en-tête Idempotency-Key ou corps), unique par client quand elle
+--    est présente ; empreinte du corps pour détecter une réutilisation
+--    avec une autre commande (409).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_payload_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_customer_idempotency
+  ON orders (customer_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+-- 2) Jetons FCM du commerce : owner_type accepte aussi 'merchant'
+--    (avant : client/courier/admin seulement, le commerce ne pouvait
+--    recevoir aucune notification push).
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'device_tokens_owner_type_check'
+  ) THEN
+    ALTER TABLE device_tokens DROP CONSTRAINT device_tokens_owner_type_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'device_tokens_owner_type_check_v2'
+  ) THEN
+    ALTER TABLE device_tokens
+      ADD CONSTRAINT device_tokens_owner_type_check_v2
+      CHECK (owner_type IN ('client', 'courier', 'admin', 'merchant'));
+  END IF;
+END $$;

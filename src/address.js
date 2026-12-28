@@ -11,6 +11,7 @@
 // possible.
 import express from 'express';
 import { fetchJson } from './http.js';
+import { rateLimit } from './rate-limit.js';
 
 export const addressRouter = express.Router();
 
@@ -37,9 +38,11 @@ function toSuggestion(place) {
   };
 }
 
-addressRouter.get('/address/suggest', async (req, res) => {
+addressRouter.get('/address/suggest', rateLimit({ max: 120 }), async (req, res) => {
   const q = String(req.query.q || '').trim();
-  if (q.length < 3) return res.json({ ok: true, suggestions: [] });
+  if (q.length < 3 || q.length > 200) {
+    return res.json({ ok: true, suggestions: [] });
+  }
   try {
     const params = new URLSearchParams({
       q,

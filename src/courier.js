@@ -16,16 +16,30 @@ import bcrypt from 'bcryptjs';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { all, get, run } from './db.js';
-import { isValidHandoverCode, loadOrderWithItems } from './orders.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
+import {
+  isValidHandoverCode,
+  loadOrderWithItems,
+  serializeOrdersWithItems,
+} from './orders.js';
 import { sendOrderReceipt } from './email.js';
-import { photoUpload, photoUploadError } from './photos.js';
+import {
+  photoUpload,
+  photoUploadError,
+  validateUploadedPhoto,
+} from './photos.js';
 import {
   notifyDropoff,
   notifyOrderStatusChange,
 } from './notifications.js';
-import { sessionVersionMatches } from './verification.js';
+import {
+  isLoginBlocked,
+  recordLoginFailure,
+  resetLoginFailures,
+  sessionVersionMatches,
+} from './verification.js';
+import { createRateLimiter, rateLimit } from './rate-limit.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const JWT_EXPIRES_IN = '30d';
 // 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
 export const PASSWORD_MIN_LENGTH = 12;
@@ -79,8 +93,8 @@ export async function requireCourier(req, res, next) {
     return res.status(401).json({ ok: false, error: 'auth_required' });
   }
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
-    if (payload.courier_id == null) {
+    const payload = jwt.verify(token, JWT_SECRET, JWT_VERIFY_OPTIONS);
+    if (payload.courier_id == null || (payload.role && payload.role !== 'courier')) {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
     }
     const courier = await get('SELECT * FROM couriers WHERE id = $1', payload.courier_id);
@@ -117,20 +131,31 @@ async function loadAssignedOrder(orderId, courierId) {
 
 export const courierRouter = Router();
 
+// Audit : le code de remise n'a que 4 chiffres — borner les essais
+// faux (10 / 15 min par livreur + commande) pour empêcher le
+// balayage des 9 000 combinaisons.
+const handoverAttempts = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+
 // POST /api/courier/login — connexion livreur (nom d'utilisateur +
 // mot de passe). Pas de code e-mail : les comptes sont créés par
 // l'admin. Erreur générique dans tous les cas (on ne révèle jamais si
 // c'est l'identifiant ou le mot de passe qui est faux).
-courierRouter.post('/courier/login', async (req, res) => {
+courierRouter.post('/courier/login', rateLimit({ max: 30 }), async (req, res) => {
   const username = normalizeUsername(req.body?.username);
   const password = String(req.body?.password || '');
+  const blockKey = `courier:${username}`;
+  if (isLoginBlocked(blockKey)) {
+    return res.status(429).json({ ok: false, error: 'too_many_attempts' });
+  }
   const courier = await get(
     'SELECT * FROM couriers WHERE username = $1',
     username,
   );
   if (!courier || !bcrypt.compareSync(password, courier.password_hash)) {
+    recordLoginFailure(blockKey);
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
   }
+  resetLoginFailures(blockKey);
   if (courier.status === 'suspendu') {
     return res.status(403).json({ ok: false, error: 'account_suspended' });
   }
@@ -156,14 +181,19 @@ courierRouter.get('/courier/me', requireCourier, (req, res) => {
 // figure pas : seules les livraisons ont un livreur.
 courierRouter.get('/courier/deliveries', requireCourier, async (req, res) => {
   const rows = await all(
-    `SELECT id FROM orders WHERE courier_id = $1
-     AND status NOT IN ('terminee', 'annulee') ORDER BY id`,
+    `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
+            COALESCE(c.email, c.google_email) AS customer_email,
+            cr.username AS courier_name, m.name AS merchant_name
+     FROM orders o
+     LEFT JOIN customers c ON c.id = o.customer_id
+     LEFT JOIN couriers cr ON cr.id = o.courier_id
+     LEFT JOIN merchants m ON m.id = o.merchant_id
+     WHERE o.courier_id = $1
+       AND o.status NOT IN ('terminee', 'annulee') ORDER BY o.id`,
     req.courier.id,
   );
-  const orders = [];
-  for (const row of rows) {
-    orders.push(await loadOrderWithItems(row.id));
-  }
+  // Sans code de remise ni commission (défauts du sérialiseur).
+  const orders = await serializeOrdersWithItems(rows);
   return res.json({ ok: true, orders });
 });
 
@@ -234,10 +264,15 @@ courierRouter.post('/courier/deliveries/:id/position', requireCourier, async (re
 async function finalizeDelivery(order, { viaDropoff = false } = {}) {
   const now = new Date().toISOString();
   const finalTotal = order.final_total_cents ?? order.total_cents;
-  await run(
-    'UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3 WHERE id = $4',
+  const updated = await run(
+    `UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3
+     WHERE id = $4 AND status = 'en_livraison' RETURNING id`,
     'terminee', finalTotal, now, order.id,
   );
+  if (updated.rows.length === 0) {
+    // Déjà terminée par une requête concurrente : idempotent.
+    return loadOrderWithItems(order.id);
+  }
   await run('DELETE FROM courier_positions WHERE order_id = $1', order.id);
   if (!order.receipt_email_sent_at) {
     sendOrderReceipt(order.id).catch((err) => console.error('[receipt]', err.message));
@@ -276,8 +311,17 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, async (req
     return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
   }
   if (code !== order.handover_code) {
+    const attempt = handoverAttempts.check(`${req.courier.id}:${id}`);
+    if (!attempt.allowed) {
+      return res.status(429).json({
+        ok: false,
+        error: 'too_many_attempts',
+        retry_after_seconds: attempt.retry_after_seconds,
+      });
+    }
     return res.status(403).json({ ok: false, error: 'handover_code_invalid' });
   }
+  handoverAttempts.reset(`${req.courier.id}:${id}`);
   const finished = await finalizeDelivery(order);
   return res.json({ ok: true, order: finished });
 });
@@ -297,6 +341,9 @@ courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, (req
     }
     if (!req.file) {
       return res.status(400).json({ ok: false, error: 'photo_required' });
+    }
+    if (!validateUploadedPhoto(req.file)) {
+      return res.status(400).json({ ok: false, error: 'invalid_file_type' });
     }
     const id = Number(req.params.id);
     const order = await loadAssignedOrder(id, req.courier.id);

@@ -11,7 +11,9 @@ import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual } from './security.js';
 import { fetchJson } from './http.js';
+import { createRateLimiter } from './rate-limit.js';
 import { photoUrl } from './photos.js';
 import {
   emailSettingsFromStore,
@@ -25,7 +27,6 @@ if (!ADMIN_TOKEN && !process.env.ADMIN_EMAIL) {
   console.warn('[admin] Ni ADMIN_TOKEN ni ADMIN_EMAIL définis — les routes /api/admin/* sont fermées (503).');
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 
 /// La connexion admin courriel + mot de passe + MFA (auth v22)
 /// est-elle configurée dans l'environnement ? (ADMIN_EMAIL +
@@ -37,12 +38,6 @@ export function adminEnvConfigured(env = process.env) {
     String(env.ADMIN_EMAIL || '').trim() &&
     String(env.ADMIN_PASSWORD_HASH || '').trim(),
   );
-}
-
-function safeEqual(a, b) {
-  const ab = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
 /// Routes /api/admin/* : jeton historique ADMIN_TOKEN OU jeton JWT
@@ -58,8 +53,12 @@ export function requireAdmin(req, res, next) {
   }
   if (token) {
     try {
-      const payload = jwt.verify(token, JWT_SECRET);
-      if (payload.role === 'admin') {
+      const payload = jwt.verify(token, JWT_SECRET, JWT_VERIFY_OPTIONS);
+      const expectedAdminEmail = normalizeEmail(process.env.ADMIN_EMAIL);
+      if (
+        payload.role === 'admin' &&
+        (!expectedAdminEmail || normalizeEmail(payload.email) === expectedAdminEmail)
+      ) {
         req.admin = { via: 'jwt', email: payload.email || null };
         return next();
       }
@@ -260,14 +259,20 @@ async function getDangerPasswordHash() {
 // Tant qu'aucun mot de passe n'est défini (ancienne appli, avant la
 // première définition), la suppression reste possible sans mot de
 // passe — dès qu'il est défini, il est exigé partout.
+const dangerAttempts = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+
 async function verifyDangerPassword(password) {
   const hash = await getDangerPasswordHash();
   if (!hash) return { ok: true };
   const given = String(password || '');
   if (!given) return { ok: false, error: 'danger_password_required' };
   if (!bcrypt.compareSync(given, hash)) {
+    // Audit : borner le balayage du mot de passe de zone dangereuse.
+    const attempt = dangerAttempts.check('danger-password');
+    if (!attempt.allowed) return { ok: false, error: 'too_many_attempts' };
     return { ok: false, error: 'danger_password_invalid' };
   }
+  dangerAttempts.reset('danger-password');
   return { ok: true };
 }
 
@@ -652,74 +657,121 @@ adminRouter.delete('/categories/:key', async (req, res) => {
 //   price_unit?, on_special?, deposit_cents?, purchase_price_cents? }] } — l'unité
 // ('piece' | 'lb' | 'kg'), le prix spécial, la consigne et le prix
 // d'achat (v0.7.14) sont facultatifs (un ancien client ne les envoie pas).
-adminRouter.post('/inventory', async (req, res) => {
-  const body = req.body || {};
-  const prices = body.prices;
-  if (!Array.isArray(prices)) {
-    return res.status(400).json({ ok: false, error: 'prices_required' });
-  }
-  let updated = 0;
+/// Validation pure de l'inventaire (audit) : tout est validé AVANT
+/// la moindre écriture — avant, une ligne invalide en milieu de
+/// liste laissait les prix précédents déjà modifiés. Bornes et
+/// doublons refusés. Renvoie { error, product_id? } ou { entries }.
+export function validateInventoryInput(body) {
+  const prices = body?.prices;
+  if (!Array.isArray(prices)) return { error: 'prices_required' };
+  if (prices.length > 1000) return { error: 'too_many_prices' };
+  const seen = new Set();
+  const entries = [];
   for (const p of prices) {
     const product_id = Number(p?.product_id);
     const price_cents = Math.floor(Number(p?.price_cents));
-    if (!Number.isInteger(product_id) || !Number.isInteger(price_cents) || price_cents < 0) {
-      return res.status(400).json({ ok: false, error: 'price_invalid', product_id });
+    if (
+      !Number.isInteger(product_id) || product_id <= 0 ||
+      !Number.isInteger(price_cents) || price_cents < 0 || price_cents > 1000000
+    ) {
+      return { error: 'price_invalid', product_id };
     }
+    if (seen.has(product_id)) return { error: 'duplicate_product', product_id };
+    seen.add(product_id);
     const priceUnitRaw = p?.price_unit != null ? String(p.price_unit).trim() : null;
     if (priceUnitRaw != null && !['piece', 'lb', 'kg'].includes(priceUnitRaw)) {
-      return res.status(400).json({ ok: false, error: 'price_unit_invalid', product_id });
+      return { error: 'price_unit_invalid', product_id };
     }
-    const product = await get('SELECT id FROM products WHERE id = $1', product_id);
-    if (!product) {
-      return res.status(400).json({ ok: false, error: 'product_not_found', product_id });
-    }
-    const available = p?.available === undefined ? price_cents > 0 : p.available === true;
-    const sets = ['price_cents = $1', 'available = $2'];
-    const params = [price_cents, available];
-    if (priceUnitRaw != null) {
-      sets.push(`price_unit = $${params.length + 1}`);
-      params.push(priceUnitRaw);
-      sets.push(`sold_by_weight = $${params.length + 1}`);
-      params.push(priceUnitRaw === 'lb' || priceUnitRaw === 'kg');
-    }
-    if (p?.on_special !== undefined) {
-      sets.push(`on_special = $${params.length + 1}`);
-      params.push(p.on_special === true);
-    }
+    const entry = {
+      product_id,
+      price_cents,
+      available: p?.available === undefined ? price_cents > 0 : p.available === true,
+      price_unit: priceUnitRaw,
+      on_special: p?.on_special === undefined ? undefined : p.on_special === true,
+      deposit_cents: undefined,
+      purchase_price_cents: undefined,
+    };
     if (p?.deposit_cents !== undefined) {
       const depositCents = Math.floor(Number(p.deposit_cents));
-      if (!Number.isInteger(depositCents) || depositCents < 0) {
-        return res.status(400).json({ ok: false, error: 'deposit_invalid', product_id });
+      if (!Number.isInteger(depositCents) || depositCents < 0 || depositCents > 100000) {
+        return { error: 'deposit_invalid', product_id };
       }
-      sets.push(`deposit_cents = $${params.length + 1}`);
-      params.push(depositCents);
+      entry.deposit_cents = depositCents;
     }
-    // Prix d'achat (v0.7.14) : fixé à l'inventaire du matin, comme le
-    // prix de vente. Il ne sort jamais dans le catalogue public.
     if (p?.purchase_price_cents !== undefined) {
       const purchaseCents = Math.floor(Number(p.purchase_price_cents));
-      if (!Number.isInteger(purchaseCents) || purchaseCents < 0) {
-        return res.status(400).json({ ok: false, error: 'purchase_price_invalid', product_id });
+      if (!Number.isInteger(purchaseCents) || purchaseCents < 0 || purchaseCents > 1000000) {
+        return { error: 'purchase_price_invalid', product_id };
       }
-      sets.push(`purchase_price_cents = $${params.length + 1}`);
-      params.push(purchaseCents);
+      entry.purchase_price_cents = purchaseCents;
     }
-    params.push(product_id);
-    await run(
-      `UPDATE products SET ${sets.join(', ')} WHERE id = $${params.length}`,
-      ...params,
-    );
-    updated += 1;
+    entries.push(entry);
   }
   const date = String(body.date || new Date().toISOString().slice(0, 10));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: 'date_invalid' };
   const note = body.note != null ? String(body.note) : null;
+  if (note && note.length > 500) return { error: 'note_too_long' };
+  return { entries, date, note };
+}
+
+adminRouter.post('/inventory', async (req, res) => {
+  const { error, product_id, entries, date, note } =
+    validateInventoryInput(req.body || {});
+  if (error) {
+    return res.status(400).json({ ok: false, error, ...(product_id ? { product_id } : {}) });
+  }
+  // Existence vérifiée en une requête, puis tout en transaction.
+  if (entries.length > 0) {
+    const found = await all(
+      'SELECT id FROM products WHERE id = ANY($1)',
+      entries.map((e) => e.product_id),
+    );
+    const foundIds = new Set(found.map((r) => r.id));
+    const missing = entries.find((e) => !foundIds.has(e.product_id));
+    if (missing) {
+      return res.status(400).json({
+        ok: false,
+        error: 'product_not_found',
+        product_id: missing.product_id,
+      });
+    }
+  }
   const now = new Date().toISOString();
-  await run(
-    `INSERT INTO inventory (id, date, note, updated_at) VALUES (1, $1, $2, $3)
-     ON CONFLICT (id) DO UPDATE SET date = EXCLUDED.date, note = EXCLUDED.note, updated_at = EXCLUDED.updated_at`,
-    date, note, now,
-  );
-  return res.json({ ok: true, updated, date, note });
+  await transaction(async (db) => {
+    for (const e of entries) {
+      const sets = ['price_cents = $1', 'available = $2'];
+      const params = [e.price_cents, e.available];
+      if (e.price_unit != null) {
+        sets.push(`price_unit = $${params.length + 1}`);
+        params.push(e.price_unit);
+        sets.push(`sold_by_weight = $${params.length + 1}`);
+        params.push(e.price_unit === 'lb' || e.price_unit === 'kg');
+      }
+      if (e.on_special !== undefined) {
+        sets.push(`on_special = $${params.length + 1}`);
+        params.push(e.on_special);
+      }
+      if (e.deposit_cents !== undefined) {
+        sets.push(`deposit_cents = $${params.length + 1}`);
+        params.push(e.deposit_cents);
+      }
+      if (e.purchase_price_cents !== undefined) {
+        sets.push(`purchase_price_cents = $${params.length + 1}`);
+        params.push(e.purchase_price_cents);
+      }
+      params.push(e.product_id);
+      await db.run(
+        `UPDATE products SET ${sets.join(', ')} WHERE id = $${params.length}`,
+        ...params,
+      );
+    }
+    await db.run(
+      `INSERT INTO inventory (id, date, note, updated_at) VALUES (1, $1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET date = EXCLUDED.date, note = EXCLUDED.note, updated_at = EXCLUDED.updated_at`,
+      date, note, now,
+    );
+  });
+  return res.json({ ok: true, updated: entries.length, date, note });
 });
 
 // --- Réglages IA ---

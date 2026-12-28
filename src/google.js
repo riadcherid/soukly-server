@@ -9,6 +9,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { get, run } from './db.js';
+import { rateLimit } from './rate-limit.js';
 import { fetchJson } from './http.js';
 import { publicCustomer, signToken } from './auth.js';
 import { getSetting, googleSettingsFromStore } from './admin.js';
@@ -63,7 +64,7 @@ googleRouter.get('/config/google', async (req, res) => {
 // POST /api/auth/google — échange du code côté serveur.
 // Corps : { code, redirect_uri? } (redirect_uri = 'postmessage' par défaut,
 // comme pour la fenêtre Google Identity Services de l'appli web).
-googleRouter.post('/auth/google', async (req, res) => {
+googleRouter.post('/auth/google', rateLimit({ max: 30 }), async (req, res) => {
   const code = String(req.body?.code || '').trim();
   const redirect_uri = String(req.body?.redirect_uri || 'postmessage');
   if (!code) return res.status(400).json({ ok: false, error: 'code_required' });
@@ -113,8 +114,10 @@ googleRouter.post('/auth/google', async (req, res) => {
     }
 
     const customer = await findOrCreateGoogleCustomer({
-      email: info.email,
-      name: info.name || [info.given_name, info.family_name].filter(Boolean).join(' '),
+      email: String(info.email).trim().toLowerCase(),
+      name: String(
+        info.name || [info.given_name, info.family_name].filter(Boolean).join(' '),
+      ).trim().slice(0, 120),
     });
     if (customer.account_status === 'suspended' ||
         customer.account_status === 'deleted') {
@@ -136,7 +139,7 @@ googleRouter.post('/auth/google', async (req, res) => {
 // Corps : { identity_token, name? }. Le jeton est vérifié par la clé
 // publique Apple (JWKS) : émetteur, audience (identifiant du paquet iOS)
 // et expiration. Aucun secret Apple n'est nécessaire ici.
-googleRouter.post('/auth/apple', async (req, res) => {
+googleRouter.post('/auth/apple', rateLimit({ max: 30 }), async (req, res) => {
   const identity_token = String(req.body?.identity_token || '').trim();
   if (!identity_token) {
     return res.status(400).json({ ok: false, error: 'token_required' });
@@ -161,10 +164,16 @@ googleRouter.post('/auth/apple', async (req, res) => {
       issuer: 'https://appleid.apple.com',
       audience: clientId,
     });
+    // Audit : ne lier par courriel que si Apple le dit vérifié
+    // (email_verified peut être booléen ou chaîne selon le jeton).
+    const appleEmailVerified =
+      payload.email_verified === true || payload.email_verified === 'true';
     const customer = await findOrCreateAppleCustomer({
       sub: payload.sub,
-      email: payload.email || null,
-      name: String(req.body?.name || '').trim() || null,
+      email: appleEmailVerified && payload.email
+        ? String(payload.email).trim().toLowerCase()
+        : null,
+      name: String(req.body?.name || '').trim().slice(0, 120) || null,
     });
     if (customer.account_status === 'suspended' ||
         customer.account_status === 'deleted') {

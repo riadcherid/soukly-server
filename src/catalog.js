@@ -33,16 +33,41 @@ function toProduct(row) {
 
 export { toProduct };
 
+// Audit : un produit de commerce n'est public que si le commerce
+// l'est (approuvé, profil complet, double vérification, non
+// suspendu — mêmes règles que GET /merchants). Avant, le catalogue
+// public exposait aussi les produits de commerces en attente,
+// refusés ou suspendus. Les produits historiques (merchant_id
+// NULL) restent publics comme avant.
+export const PUBLIC_PRODUCT_SQL = `
+  SELECT p.* FROM products p
+  LEFT JOIN merchants m ON m.id = p.merchant_id
+  WHERE p.merchant_id IS NULL
+     OR (
+       m.status = 'approuve'
+       AND m.email_verified_at IS NOT NULL
+       AND m.phone_verified_at IS NOT NULL
+       AND m.suspended_at IS NULL
+       AND COALESCE(m.legal_name, '') <> ''
+       AND COALESCE(m.neq, '') <> ''
+       AND COALESCE(m.gst_number, '') <> ''
+       AND COALESCE(m.qst_number, '') <> ''
+       AND COALESCE(m.responsible_name, '') <> ''
+       AND COALESCE(m.billing_email, '') <> ''
+       AND COALESCE(m.bank_account_holder, '') <> ''
+       AND COALESCE(m.bank_institution, '') <> ''
+       AND COALESCE(m.bank_transit, '') <> ''
+       AND COALESCE(m.bank_account_ciphertext, '') <> ''
+       AND COALESCE(m.bank_account_last4, '') <> ''
+     )`;
+
 catalogRouter.get('/catalog', async (req, res) => {
   const categories = await all('SELECT key, label, sort FROM categories ORDER BY sort');
-  // Marketplace (étape 1) : ?merchant_id= limite le catalogue aux
-  // produits d'un commerce. Sans le paramètre, comportement
-  // historique inchangé (tout le catalogue, merchant_id NULL inclus).
   const merchantId = Number(req.query.merchant_id);
   const products = (
     Number.isInteger(merchantId) && merchantId > 0
-      ? await all('SELECT * FROM products WHERE merchant_id = $1 ORDER BY id', merchantId)
-      : await all('SELECT * FROM products ORDER BY id')
+      ? await all(`${PUBLIC_PRODUCT_SQL} AND p.merchant_id = $1 ORDER BY p.id`, merchantId)
+      : await all(`${PUBLIC_PRODUCT_SQL} ORDER BY p.id`)
   ).map(toProduct);
   const inv = await get('SELECT date, note, updated_at FROM inventory WHERE id = 1');
   res.json({
