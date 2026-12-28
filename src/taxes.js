@@ -1,6 +1,7 @@
 // Taxes TPS / TVQ — règles confirmées par Riad (2026-11-15).
 // Prix affichés hors taxes ; taxes calculées et ajoutées au total.
-// TPS 5 %, TVQ 9,975 % calculée sur (prix + TPS) — méthode québécoise.
+// TPS 5 %, TVQ 9,975 % calculée sur le prix hors TPS (depuis 2013 ;
+// correction TAX-01 du 2026-12-28, avant : sur prix + TPS).
 // Arrondi à l'entier (cent) par ligne, au plus proche (Math.round).
 //
 // Par rayon (défaut) :
@@ -41,13 +42,14 @@ const PATISSERIE_CATEGORY = 'patisserie';
 // Seuil pâtisserie : 6 pièces ou plus du même produit → détaxé.
 const PATISSERIE_TAX_FREE_MIN_QTY = 6;
 
-/// Taxe d'un montant en cents : TPS 5 % puis TVQ 9,975 % sur (montant + TPS).
+/// Taxe d'un montant en cents : TPS 5 % et TVQ 9,975 %, chacune sur
+/// le montant hors taxes (TVQ hors TPS depuis 2013, TAX-01).
 /// Renvoie { tps, tvq } en cents (entiers, arrondis au plus proche).
 /// Arithmétique entière (pas de flottants) pour que le calcul soit
 /// identique côté serveur et côté appli.
 export function taxOnAmount(amountCents) {
   const tps = Math.floor((amountCents * 5 + 50) / 100);
-  const tvq = Math.floor(((amountCents + tps) * 9975 + 50000) / 100000);
+  const tvq = Math.floor((amountCents * 9975 + 50000) / 100000);
   return { tps, tvq };
 }
 
