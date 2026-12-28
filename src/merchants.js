@@ -32,6 +32,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { all, get, run } from './db.js';
+import { identityStatusForAccount } from './identity-sync.js';
 import { rateLimit } from './rate-limit.js';
 import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import { handleDescribePhoto, requireAdmin } from './admin.js';
@@ -775,11 +776,34 @@ export async function requireMerchant(req, res, next) {
     if (merchant.status !== 'approuve') {
       return res.status(401).json({ ok: false, error: 'auth_invalid' });
     }
+    const identityStatus = await identityStatusForAccount(merchant);
+    if (identityStatus === 'suspended' || identityStatus === 'deleted') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
     req.merchant = merchant;
     return next();
   } catch {
     return res.status(401).json({ ok: false, error: 'auth_invalid' });
   }
+}
+
+/// Garde métier commerce (S03) : double vérification complète
+/// pour commandes/demande de livreur/réponses d'avis. Sans
+/// téléphone vérifié, le commerce approuvé au courriel prouvé
+/// garde les routes de dossier (profil, catalogue) seulement.
+export function requireMerchantBusiness(req, res, next) {
+  const m = req.merchant;
+  if (!m?.email_verified_at || !m?.phone_verified_at) {
+    return res.status(403).json({
+      ok: false,
+      error: 'account_pending_verification',
+      needs: [
+        ...(!m?.email_verified_at ? ['email'] : []),
+        ...(!m?.phone_verified_at ? ['phone'] : []),
+      ],
+    });
+  }
+  return next();
 }
 
 export const merchantsRouter = Router();
@@ -864,6 +888,15 @@ merchantsRouter.post('/merchants/login', rateLimit({ max: 30 }), async (req, res
   }
   if (merchant.suspended_at) {
     return res.status(403).json({ ok: false, error: 'account_suspended' });
+  }
+  if (!merchant.email_verified_at) {
+    // S03 : approuvé mais courriel non prouvé — vérification ou
+    // réinitialisation par code courriel d'abord.
+    return res.status(403).json({
+      ok: false,
+      error: 'account_pending_verification',
+      needs: ['email'],
+    });
   }
   return res.json({
     ok: true,

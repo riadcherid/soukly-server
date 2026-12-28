@@ -19,7 +19,7 @@
 //   (avec notation produit), agrégats joints en une requête.
 import { Router } from 'express';
 import { all, get, run } from './db.js';
-import { requireAuth } from './auth.js';
+import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { rateLimit } from './rate-limit.js';
 import {
   MERCHANT_PROFILE_COMPLETE_SQL,
@@ -71,7 +71,7 @@ export const favoritesRouter = Router();
 // GET /api/auth/me/favorites — favoris du client connecté,
 // commerces et produits séparés, plus récent d'abord dans chaque
 // liste, notation incluse (avis masqués exclus des moyennes).
-favoritesRouter.get('/auth/me/favorites', requireAuth, async (req, res) => {
+favoritesRouter.get('/auth/me/favorites', requireAuth, requireVerifiedCustomer, async (req, res) => {
   const merchantRows = await all(
     `SELECT merchants.*, ra.rating_average, ra.rating_count
      FROM customer_favorites f
@@ -113,6 +113,7 @@ favoritesRouter.get('/auth/me/favorites', requireAuth, async (req, res) => {
 favoritesRouter.post(
   '/auth/me/favorites',
   requireAuth,
+  requireVerifiedCustomer,
   rateLimit({ max: 120 }),
   async (req, res) => {
     const target = parseFavoriteTarget(req.body);
@@ -149,6 +150,7 @@ favoritesRouter.post(
 favoritesRouter.delete(
   '/auth/me/favorites',
   requireAuth,
+  requireVerifiedCustomer,
   rateLimit({ max: 120 }),
   async (req, res) => {
     const target = parseFavoriteTarget({

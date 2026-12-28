@@ -19,9 +19,10 @@ async function findOrCreateGoogleCustomer({ email, name }) {
   if (customer) return customer;
   const created_at = new Date().toISOString();
   const result = await run(
-    // Auth v22 : courriel déjà vérifié par Google.
+    // S03 : courriel vérifié par Google, téléphone à vérifier
+    // avant les routes métier (compte en attente).
     `INSERT INTO customers (name, phone, password_hash, google_email, auth_provider, created_at, email_verified_at, account_status)
-     VALUES ($1, NULL, NULL, $2, 'google', $3, $3, 'active') RETURNING *`,
+     VALUES ($1, NULL, NULL, $2, 'google', $3, $3, 'pending_verification') RETURNING *`,
     name || email.split('@')[0], email, created_at,
   );
   return result.rows[0];
@@ -40,9 +41,10 @@ async function findOrCreateAppleCustomer({ sub, email, name }) {
   const created_at = new Date().toISOString();
   const displayName = name || (email ? email.split('@')[0] : 'Client Apple');
   const result = await run(
-    // Auth v22 : courriel déjà vérifié par Apple.
+    // S03 : courriel vérifié par Apple, téléphone à vérifier
+    // avant les routes métier (compte en attente).
     `INSERT INTO customers (name, phone, password_hash, google_email, apple_sub, auth_provider, created_at, email_verified_at, account_status)
-     VALUES ($1, NULL, NULL, $2, $3, 'apple', $4, $4, 'active') RETURNING *`,
+     VALUES ($1, NULL, NULL, $2, $3, 'apple', $4, $4, 'pending_verification') RETURNING *`,
     displayName, email || null, sub, created_at,
   );
   return result.rows[0];

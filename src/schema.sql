@@ -934,3 +934,26 @@ CREATE TABLE IF NOT EXISTS customer_favorites (
   created_at TEXT NOT NULL,
   PRIMARY KEY (customer_id, target_type, target_id)
 );
+
+-- S01 (audit ChatGPT 2026-12-28) : un compte de rôle ne peut
+-- appartenir qu'à une identité. Index uniques partiels créés
+-- seulement s'il n'y a aucun doublon existant (sinon le démarrage
+-- ne doit pas casser ; la quarantaine identity.js nettoie).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM user_roles WHERE customer_id IS NOT NULL
+                 GROUP BY customer_id HAVING COUNT(*) > 1) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_roles_customer_unique
+      ON user_roles (customer_id) WHERE customer_id IS NOT NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM user_roles WHERE merchant_id IS NOT NULL
+                 GROUP BY merchant_id HAVING COUNT(*) > 1) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_roles_merchant_unique
+      ON user_roles (merchant_id) WHERE merchant_id IS NOT NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM user_roles WHERE courier_id IS NOT NULL
+                 GROUP BY courier_id HAVING COUNT(*) > 1) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_roles_courier_unique
+      ON user_roles (courier_id) WHERE courier_id IS NOT NULL;
+  END IF;
+END $$;

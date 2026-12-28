@@ -22,8 +22,8 @@
 // le livreur le verra quand il sera assigné).
 import { Router } from 'express';
 import { all, get, run } from './db.js';
-import { requireAuth } from './auth.js';
-import { requireCourier } from './courier.js';
+import { requireAuth, requireVerifiedCustomer } from './auth.js';
+import { requireCourier, requireCourierBusiness } from './courier.js';
 import {
   notifyOrderMessage,
   requireAnyAuth,
@@ -68,7 +68,7 @@ export const messagesRouter = Router();
 
 // POST /api/orders/:id/messages — le client écrit au livreur de SA
 // commande (en cours : ni terminée ni annulée).
-messagesRouter.post('/orders/:id/messages', requireAuth, async (req, res) => {
+messagesRouter.post('/orders/:id/messages', requireAuth, requireVerifiedCustomer, async (req, res) => {
   const id = Number(req.params.id);
   const order = await get('SELECT * FROM orders WHERE id = $1', id);
   if (!order || order.customer_id !== req.customer.id) {
@@ -94,6 +94,7 @@ messagesRouter.post('/orders/:id/messages', requireAuth, async (req, res) => {
 messagesRouter.post(
   '/courier/deliveries/:id/messages',
   requireCourier,
+  requireCourierBusiness,
   async (req, res) => {
     const id = Number(req.params.id);
     const order = await get('SELECT * FROM orders WHERE id = $1', id);

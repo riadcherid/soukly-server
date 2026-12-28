@@ -72,6 +72,12 @@ import { adminEnvConfigured, getSetting, requireAdmin } from './admin.js';
 import { notifyAccountDecision } from './notifications.js';
 import { validateFullAddress } from './address.js';
 import { linkAccountToIdentity } from './identity.js';
+import {
+  applyVerifiedContactChange,
+  revokeAllLinkedSessions,
+  setCanonicalPassword,
+  syncVerifiedContactToIdentity,
+} from './identity-sync.js';
 
 
 export const PASSWORD_MIN_LENGTH = 12;
@@ -933,6 +939,13 @@ authV2Router.post('/auth/v2/verify-email', rateLimit({ max: 30 }), async (req, r
     account.id,
   );
   await logSecurityEvent(role, account.id, 'email_verified');
+  // S01/S02 : courriel prouvé -> rattachement à l'identité de ce
+  // courriel (ou libération si elle était non prouvée) + synchro.
+  try {
+    await linkAccountToIdentity(role, account.id, 'email_verified');
+  } catch (err) {
+    console.error('[identity] rattachement après vérification :', err.message);
+  }
   const updated = await refreshActivation(role, result.rows[0]);
   return res.json(verificationState(role, updated));
 });
@@ -1007,6 +1020,8 @@ authV2Router.post('/auth/v2/verify-phone', rateLimit({ max: 30 }), async (req, r
     account.id,
   );
   await logSecurityEvent(role, account.id, 'phone_verified');
+  const fresh = await loadAccount(role, account.id);
+  await syncVerifiedContactToIdentity(role, fresh);
   const updated = await refreshActivation(role, result.rows[0]);
   return res.json(verificationState(role, updated));
 });
@@ -1333,27 +1348,22 @@ authV2Router.post('/auth/v2/reset-password', rateLimit({ max: 30 }), async (req,
     code: req.body?.code,
   });
   if (!verified.ok) return codeErrorResponse(res, verified);
-  const table = ROLE_TABLES[role];
   const newHash = bcrypt.hashSync(password, 10);
-  const updated = await run(
-    `UPDATE ${table}
-     SET password_hash = $1, session_version = session_version + 1
-     WHERE id = $2 RETURNING user_id`,
-    newHash,
+  // S01/S02 : le code courriel prouve le courriel ; mot de passe
+  // canonique unique, toutes sessions révoquées, rattachement
+  // prouvé à l'identité de ce courriel.
+  await run(
+    `UPDATE ${ROLE_TABLES[role]}
+     SET email_verified_at = COALESCE(email_verified_at, $1)
+     WHERE id = $2`,
+    new Date().toISOString(),
     account.id,
   );
-  // Identité unique (v28) : le nouveau mot de passe devient celui
-  // du compte unique (sessions d'identité invalidées aussi).
-  const linkedUserId = updated.rows[0]?.user_id;
-  if (linkedUserId) {
-    await run(
-      `UPDATE users SET password_hash = $1,
-         session_version = session_version + 1, updated_at = $2
-       WHERE id = $3`,
-      newHash,
-      new Date().toISOString(),
-      linkedUserId,
-    );
+  await setCanonicalPassword(role, account.id, newHash);
+  try {
+    await linkAccountToIdentity(role, account.id, 'password_reset');
+  } catch (err) {
+    console.error('[identity] rattachement après reset :', err.message);
   }
   await logSecurityEvent(role, account.id, 'password_reset');
   notifySecurityByEmail(destination, 'password_reset');
@@ -1390,10 +1400,15 @@ authV2Router.delete('/auth/me', requireAuth, async (req, res) => {
 // POST /api/auth/logout-all — déconnecter partout : invalide tous
 // les jetons émis jusqu'ici, y compris celui-ci.
 authV2Router.post('/auth/logout-all', requireAuth, async (req, res) => {
-  await run(
-    'UPDATE customers SET session_version = session_version + 1 WHERE id = $1',
-    req.customer.id,
-  );
+  // S02 : identité + tous les rôles rattachés, pas seulement client.
+  if (req.customer.user_id) {
+    await revokeAllLinkedSessions(req.customer.user_id);
+  } else {
+    await run(
+      'UPDATE customers SET session_version = session_version + 1 WHERE id = $1',
+      req.customer.id,
+    );
+  }
   await logSecurityEvent('client', req.customer.id, 'logout_all');
   return res.json({ ok: true });
 });
@@ -1435,13 +1450,10 @@ authV2Router.post('/auth/me/change-email/verify', requireAuth, async (req, res) 
   const oldEmail = req.customer.email || req.customer.google_email;
   let result;
   try {
-    result = await run(
-      `UPDATE customers SET email = $1, email_verified_at = $2
-       WHERE id = $3 RETURNING *`,
-      verified.destination,
-      new Date().toISOString(),
-      req.customer.id,
+    const updated = await applyVerifiedContactChange(
+      'client', req.customer, 'email', verified.destination,
     );
+    result = { rows: [updated] };
   } catch (err) {
     if (err.code === '23505') return fail(res, 409, 'email_already_registered');
     throw err;
@@ -1491,13 +1503,10 @@ authV2Router.post('/auth/me/change-phone/verify', requireAuth, async (req, res) 
   if (duplicate) return fail(res, 409, duplicate);
   let result;
   try {
-    result = await run(
-      `UPDATE customers SET phone = $1, phone_verified_at = $2
-       WHERE id = $3 RETURNING *`,
-      verified.destination,
-      new Date().toISOString(),
-      req.customer.id,
+    const updated = await applyVerifiedContactChange(
+      'client', req.customer, 'phone', verified.destination,
     );
+    result = { rows: [updated] };
   } catch (err) {
     if (err.code === '23505') return fail(res, 409, 'phone_already_registered');
     throw err;
@@ -1614,7 +1623,7 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
          session_version = session_version + $2
        WHERE id = $3 RETURNING *`,
       nextStatus,
-      suspending ? 1 : 0,
+      1,
       id,
     );
     updated = result.rows[0];
@@ -1635,7 +1644,7 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
       status,
       suspending,
       now,
-      suspending ? 1 : 0,
+      1,
       id,
     );
     updated = result.rows[0];
@@ -1668,7 +1677,7 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
          session_version = session_version + $2
        WHERE id = $3 RETURNING *`,
       nextStatus,
-      suspending ? 1 : 0,
+      1,
       id,
     );
     updated = result.rows[0];

@@ -191,12 +191,12 @@ test('schéma et montage v31 : colonne, table favoris, routes, version', () => {
     'utf8',
   );
   assert.ok(index.includes("app.use('/api', favoritesRouter)"));
-  assert.ok(index.includes("version: '0.8.8'"));
+  assert.ok(index.includes("version: '0.8.9'"));
 
   const pkg = JSON.parse(
     fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
   );
-  assert.equal(pkg.version, '0.8.8');
+  assert.equal(pkg.version, '0.8.9');
 
   const reviews = fs.readFileSync(
     new URL('../src/reviews.js', import.meta.url),
@@ -217,5 +217,5 @@ test('schéma et montage v31 : colonne, table favoris, routes, version', () => {
     'utf8',
   );
   assert.ok(favorites.includes("favoritesRouter.get('/auth/me/favorites'"));
-  assert.ok(favorites.includes("'/auth/me/favorites',\n  requireAuth,\n  rateLimit"));
+  assert.ok(favorites.includes("'/auth/me/favorites',\n  requireAuth,\n  requireVerifiedCustomer,\n  rateLimit"));
 });

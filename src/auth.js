@@ -24,6 +24,10 @@ import {
   validateUploadedPhoto,
 } from './photos.js';
 import {
+  identityStatusForAccount,
+  setCanonicalPassword,
+} from './identity-sync.js';
+import {
   isLoginBlocked,
   maskEmail,
   recordLoginFailure,
@@ -188,14 +192,34 @@ export async function requireAuth(req, res, next) {
         customer.account_status === 'deleted') {
       return res.status(403).json({ ok: false, error: 'account_suspended' });
     }
-    if (customer.account_status === 'pending_verification') {
-      return res.status(403).json({ ok: false, error: 'account_pending_verification' });
+    const identityStatus = await identityStatusForAccount(customer);
+    if (identityStatus === 'suspended' || identityStatus === 'deleted') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
     }
+    // S03 : en attente de double vérification = profil et
+    // vérification seulement ; métier = requireVerifiedCustomer.
     req.customer = customer;
     return next();
   } catch {
     return res.status(401).json({ ok: false, error: 'auth_invalid' });
   }
+}
+
+/// Garde métier client (S03) : double vérification complète.
+export function requireVerifiedCustomer(req, res, next) {
+  const c = req.customer;
+  if (!c || c.account_status !== 'active' ||
+      !c.email_verified_at || !c.phone_verified_at) {
+    return res.status(403).json({
+      ok: false,
+      error: 'account_pending_verification',
+      needs: [
+        ...(!c?.email_verified_at ? ['email'] : []),
+        ...(!c?.phone_verified_at ? ['phone'] : []),
+      ],
+    });
+  }
+  return next();
 }
 
 export const authRouter = Router();
@@ -340,7 +364,7 @@ authRouter.post('/auth/register/verify', rateLimit({ max: 30 }), async (req, res
   try {
     result = await run(
     `INSERT INTO customers (name, username, phone, email, password_hash, auth_provider, created_at, email_verified_at, account_status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'active') RETURNING *`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'pending_verification') RETURNING *`,
     fields.name,
     fields.username,
     fields.phone,
@@ -360,6 +384,7 @@ authRouter.post('/auth/register/verify', rateLimit({ max: 30 }), async (req, res
     ok: true,
     token: signToken(customer),
     customer: publicCustomer(customer),
+    needs: ['phone'],
   });
 });
 
@@ -478,27 +503,14 @@ authRouter.patch('/auth/me', requireAuth, async (req, res) => {
     setClauses.push(`${column} = $${params.length}`);
   };
 
-  if (req.body?.email !== undefined) {
-    const email = normalizeEmail(req.body.email);
-    if (!isValidEmail(email)) {
-      return res.status(400).json({ ok: false, error: 'email_invalid' });
-    }
-    const taken = await get(
-      'SELECT id FROM customers WHERE email = $1 AND id <> $2',
-      email, req.customer.id,
-    );
-    if (taken) {
-      return res.status(409).json({ ok: false, error: 'email_already_registered' });
-    }
-    updates.email = email;
-    addSet('email', email);
-    // Auth v22 : une nouvelle adresse n'est pas vérifiée tant que
-    // le code n'est pas confirmé (POST /auth/me/change-email).
-    // L'ancien client continue de fonctionner (compte actif) ; la
-    // connexion v2 demandera la vérification du nouveau courriel.
-    if (email !== (req.customer.email || null)) {
-      addSet('email_verified_at', null);
-    }
+  if (req.body?.email !== undefined &&
+      normalizeEmail(req.body.email) !== (req.customer.email || null)) {
+    // S02 : pas de changement direct non vérifié du courriel
+    // d'authentification (POST /auth/me/change-email + code).
+    return res.status(400).json({
+      ok: false,
+      error: 'email_change_requires_verification',
+    });
   }
   if (req.body?.username !== undefined) {
     const username = normalizeUsername(req.body.username);
@@ -736,25 +748,11 @@ authRouter.post('/auth/change-password', requireAuth, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'current_password_invalid' });
   }
   const password_hash = bcrypt.hashSync(newPassword, 10);
-  // Audit : invalider les autres sessions (session_version++) et
-  // remettre un jeton frais à cette session-ci.
-  const result = await run(
-    `UPDATE customers
-     SET password_hash = $1, session_version = session_version + 1
-     WHERE id = $2 RETURNING *`,
-    password_hash, req.customer.id,
+  // S02 : mot de passe canonique unique, sessions révoquées.
+  const updated = await setCanonicalPassword(
+    'client', req.customer.id, password_hash,
   );
-  // Identité unique (v28) : synchroniser le mot de passe du compte
-  // unique rattaché, sans import (évite le cycle auth <-> identity).
-  if (result.rows[0].user_id) {
-    await run(
-      'UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3',
-      password_hash,
-      new Date().toISOString(),
-      result.rows[0].user_id,
-    );
-  }
-  return res.json({ ok: true, token: signToken(result.rows[0]) });
+  return res.json({ ok: true, token: signToken(updated) });
 });
 
 // POST /api/auth/logout — jeton JWT sans état : le client jette son jeton.

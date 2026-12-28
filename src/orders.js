@@ -6,7 +6,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { all, get, run, transaction } from './db.js';
-import { requireAuth } from './auth.js';
+import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { requireAdmin } from './admin.js';
 import { haversineKm, quoteDistanceFee, quoteFees } from './fees.js';
 import { computeOrderTaxes } from './taxes.js';
@@ -18,7 +18,11 @@ import {
   notifyNewOrder,
   notifyOrderStatusChange,
 } from './notifications.js';
-import { isMerchantProfileComplete, requireMerchant } from './merchants.js';
+import {
+  isMerchantProfileComplete,
+  requireMerchant,
+  requireMerchantBusiness,
+} from './merchants.js';
 import { normalizeCountry } from './address.js';
 import { rateLimit } from './rate-limit.js';
 
@@ -460,7 +464,7 @@ export const ordersRouter = Router();
 // latitude/longitude du client fournies et commerce géolocalisé
 // (sinon frais historiques par code postal). Tout total ou
 // commission envoyé par le client est ignoré.
-ordersRouter.post('/orders', requireAuth, async (req, res) => {
+ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, res) => {
   const body = req.body || {};
   // Idempotence : clé facultative (en-tête ou corps).
   const idempotencyKey = normalizeIdempotencyKey(
@@ -784,7 +788,7 @@ ordersRouter.post('/orders', requireAuth, async (req, res) => {
 });
 
 // GET /api/orders/mine — commandes du client connecté.
-ordersRouter.get('/orders/mine', requireAuth, async (req, res) => {
+ordersRouter.get('/orders/mine', requireAuth, requireVerifiedCustomer, async (req, res) => {
   // Pagination (audit) : ?limit= défaut 100, max 200 ; ?offset=.
   const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
   const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
@@ -817,7 +821,7 @@ ordersRouter.get('/orders/mine', requireAuth, async (req, res) => {
 // GET /api/merchants/me/orders — ses commandes, articles inclus.
 // Filtres : ?status=recue|en_preparation|prete|en_livraison|
 // terminee|annulee, ?limit= (défaut 100, max 200).
-ordersRouter.get('/merchants/me/orders', requireMerchant, async (req, res) => {
+ordersRouter.get('/merchants/me/orders', requireMerchant, requireMerchantBusiness, async (req, res) => {
   const status = String(req.query.status || '').trim();
   if (status && !ORDER_STATUSES.includes(status)) {
     return res.status(400).json({ ok: false, error: 'status_invalid' });
@@ -866,6 +870,7 @@ ordersRouter.get('/merchants/me/orders', requireMerchant, async (req, res) => {
 ordersRouter.patch(
   '/merchants/me/orders/:id/status',
   requireMerchant,
+  requireMerchantBusiness,
   async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1052,6 +1057,7 @@ export function estimateCourierRequestFee(fields) {
 ordersRouter.post(
   '/merchants/me/courier-requests/quote',
   requireMerchant,
+  requireMerchantBusiness,
   async (req, res) => {
     const { error, fields } = validateCourierRequestDetails({
       // Le devis n'exige que les adresses : valeurs neutres pour
@@ -1079,6 +1085,7 @@ ordersRouter.post(
 ordersRouter.post(
   '/merchants/me/courier-requests',
   requireMerchant,
+  requireMerchantBusiness,
   async (req, res) => {
     const { error, fields } = validateCourierRequestDetails(req.body);
     if (error) return res.status(400).json({ ok: false, error });
@@ -1277,6 +1284,7 @@ ordersRouter.get('/track/:token', rateLimit({ max: 120 }), async (req, res) => {
 ordersRouter.post(
   '/merchants/me/orders/:id/request-courier',
   requireMerchant,
+  requireMerchantBusiness,
   async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1538,7 +1546,7 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
 // quand la commande est en livraison (statut en_livraison). Sinon 404
 // (pas de position à montrer — on ne révèle pas l'existence d'une
 // position en dehors de la livraison).
-ordersRouter.get('/orders/:id/courier-position', requireAuth, async (req, res) => {
+ordersRouter.get('/orders/:id/courier-position', requireAuth, requireVerifiedCustomer, async (req, res) => {
   const id = Number(req.params.id);
   const order = await get('SELECT * FROM orders WHERE id = $1', id);
   if (!order || order.customer_id !== req.customer.id) {

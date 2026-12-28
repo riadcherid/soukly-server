@@ -65,6 +65,7 @@ import {
 } from './merchants.js';
 import { signCourierToken } from './courier.js';
 import { ADMIN_TOKEN } from './admin.js';
+import { revokeAllLinkedSessions } from './identity-sync.js';
 
 export const SPACES = ['client', 'merchant', 'courier', 'admin'];
 export const SPACE_STATUSES = [
@@ -188,12 +189,40 @@ export function spaceCanOpen(role, status) {
   return false;
 }
 
+/// Un profil peut-il servir d'identifiant de connexion v3 ? (S01)
+/// Jamais un compte en attente, refusé ou suspendu, et jamais sans
+/// courriel vérifié : le mot de passe d'une demande non prouvée ne
+/// doit pas ouvrir les autres espaces. Le commerce approuvé dont
+/// le profil est incomplet reste éligible (dossier à compléter),
+/// ses routes métier exigent en plus le téléphone vérifié.
+export function accountIsCredentialEligible(role, row) {
+  if (!row || !row.email_verified_at) return false;
+  if (role === 'client') return (row.account_status || 'active') === 'active';
+  if (role === 'merchant') return row.status === 'approuve' && !row.suspended_at;
+  if (role === 'courier') return (row.status || 'approuve') === 'approuve';
+  return false;
+}
+
+/// Ouverture d'espace tenant compte du compte réel (S03) : le
+/// commerce « documents à compléter » n'entre que s'il est approuvé
+/// et son courriel prouvé ; sans téléphone vérifié, seules les
+/// routes de dossier lui sont ouvertes (garde métier séparée).
+export function spaceCanOpenAccount(role, row, status) {
+  if (status === 'active') return true;
+  if (role === 'merchant' && status === 'documents_required') {
+    return Boolean(row && row.status === 'approuve' &&
+      !row.suspended_at && row.email_verified_at);
+  }
+  return false;
+}
+
 /// Dernier espace mémorisé, revérifié : s'il n'est plus ouvrable,
 /// repli sur le client actif, sinon le premier espace ouvrable,
 /// sinon null. Pur (testable).
 export function validatedLastSpace(spaces, lastSpace) {
   const openable = (space) =>
-    spaces.find((s) => s.role === space && spaceCanOpen(s.role, s.status));
+    spaces.find((s) => s.role === space &&
+      (s.can_open !== undefined ? s.can_open : spaceCanOpen(s.role, s.status)));
   if (lastSpace && openable(lastSpace)) return lastSpace;
   if (openable('client')) return 'client';
   const first = spaces.find((s) => spaceCanOpen(s.role, s.status));
@@ -308,12 +337,79 @@ async function upsertUserRole(db, userId, role, accountId, grantedBy) {
   );
 }
 
+/// Crée une identité isolée pour un compte dont la propriété du
+/// courriel n'est pas prouvée (S01) : aucun courriel d'identité,
+/// aucun mot de passe canonique — ce compte ne peut ni ouvrir ni
+/// rejoindre l'identité d'une autre personne. Il rejoindra une
+/// identité réelle après vérification du courriel.
+async function createIsolatedIdentity(db, role, account, grantedBy) {
+  const fields = identityFieldsFromAccount(role, account);
+  const user = await insertUser(db, {
+    ...fields,
+    email: null,
+    email_verified_at: null,
+    phone_verified_at: account.phone_verified_at || null,
+    password_hash: null,
+  });
+  await db.run(`UPDATE ${ROLE_TABLES[role]} SET user_id = $1 WHERE id = $2`,
+    user.id, account.id);
+  await upsertUserRole(db, user.id, role, account.id, grantedBy);
+  return user;
+}
+
+/// Détache un compte rattaché sans preuve d'une identité portant
+/// un courriel (quarantaine S01, migration des rattachements
+/// historiques par simple courriel saisi) : le compte part sous
+/// une identité isolée, les sessions des deux côtés sont
+/// révoquées, et si le mot de passe canonique de l'identité était
+/// celui de ce compte non prouvé, il est effacé (réinitialisation
+/// par courriel vérifié requise). Aucune donnée métier touchée.
+async function quarantineUnprovenLink(db, role, account, currentUser, grantedBy) {
+  await db.run(
+    'DELETE FROM user_roles WHERE user_id = $1 AND role = $2',
+    currentUser.id, role,
+  );
+  const isolated = await createIsolatedIdentity(db, role, account, grantedBy);
+  await db.run(
+    `UPDATE users SET
+       password_hash = CASE WHEN password_hash = $1 THEN NULL
+                            ELSE password_hash END,
+       session_version = session_version + 1, updated_at = $2
+     WHERE id = $3`,
+    account.password_hash || '',
+    nowIso(),
+    currentUser.id,
+  );
+  for (const t of Object.values(ROLE_TABLES)) {
+    await db.run(
+      `UPDATE ${t} SET session_version = session_version + 1 WHERE user_id = $1`,
+      currentUser.id,
+    );
+  }
+  await db.run(
+    `UPDATE ${ROLE_TABLES[role]} SET session_version = session_version + 1
+     WHERE id = $1`,
+    account.id,
+  );
+  return isolated;
+}
+
 /// Rattache un compte historique (client/commerce/livreur) à une
 /// identité unique, en la créant au besoin. Idempotent. Renvoie
 /// l'utilisateur, ou null si le compte n'existe plus.
-/// Règles : courriel normalisé identique + espace libre = même
-/// identité ; espace déjà pris par un autre compte = coexistence
-/// (identité distincte sans courriel, rien n'est écrasé).
+///
+/// S01 (audit ChatGPT 2026-12-28) : le simple courriel saisi ne
+/// prouve rien. Le rattachement à une identité portant ce
+/// courriel exige la preuve de contrôle du courriel
+/// (email_verified_at du compte — code courriel, OAuth vérifié,
+/// réinitialisation par code, ou compte historique grandfather).
+/// Sans preuve : identité isolée sans courriel ni mot de passe
+/// canonique, et tout rattachement historique non prouvé est mis
+/// en quarantaine. Avec preuve mais identité candidate non
+/// vérifiée (créée par une demande non prouvée) : ses comptes non
+/// prouvés sont quarantainés et le courriel est libéré pour le
+/// compte qui l'a prouvé. Espace déjà pris par un autre compte
+/// prouvé = coexistence isolée, rien n'est volé.
 export async function linkAccountToIdentity(role, accountId, grantedBy = 'migration') {
   const table = ROLE_TABLES[role];
   if (!table) return null;
@@ -323,50 +419,132 @@ export async function linkAccountToIdentity(role, accountId, grantedBy = 'migrat
       accountId,
     );
     if (!account) return null;
+    const fields = identityFieldsFromAccount(role, account);
+    const proven = Boolean(fields.email && account.email_verified_at);
+
     if (account.user_id) {
-      const user = await db.get(
-        'SELECT * FROM users WHERE id = $1',
+      const current = await db.get(
+        'SELECT * FROM users WHERE id = $1 FOR UPDATE',
         account.user_id,
       );
-      if (user) {
-        await upsertUserRole(db, user.id, role, account.id, grantedBy);
-        return user;
+      if (current) {
+        const currentIsClaimed = Boolean(current.email);
+        if (!proven && currentIsClaimed &&
+            current.email === fields.email) {
+          return quarantineUnprovenLink(db, role, account, current, grantedBy);
+        }
+        if (proven && current.email === fields.email) {
+          // Rattachement prouvé déjà en place : synchroniser les
+          // contacts vérifiés vers l'identité (S02).
+          const result = await db.run(
+            `UPDATE users SET
+               email_verified_at = COALESCE(email_verified_at, $1),
+               phone = CASE WHEN $2::text IS NOT NULL AND $3::text IS NOT NULL
+                                 AND (phone IS NULL OR phone = $2)
+                            THEN $2 ELSE phone END,
+               phone_verified_at = CASE
+                 WHEN $3::text IS NOT NULL AND (phone IS NULL OR phone = $2)
+                 THEN COALESCE(phone_verified_at, $3)
+                 ELSE phone_verified_at END,
+               updated_at = $4
+             WHERE id = $5 RETURNING *`,
+            account.email_verified_at,
+            account.phone || null,
+            account.phone_verified_at || null,
+            nowIso(),
+            current.id,
+          );
+          await upsertUserRole(db, current.id, role, account.id, grantedBy);
+          return result.rows[0];
+        }
+        if (!proven) {
+          // Identité isolée (sans courriel) ou courriel différent
+          // sans preuve : on ne déplace rien.
+          await upsertUserRole(db, current.id, role, account.id, grantedBy);
+          return current;
+        }
+        // Prouvé, mais rattaché à une identité isolée/autre : on
+        // tente le rattachement à l'identité du courriel prouvé
+        // ci-dessous (fusion seulement avec preuve, S01).
+        await db.run(
+          'DELETE FROM user_roles WHERE user_id = $1 AND role = $2',
+          current.id, role,
+        );
       }
     }
-    const fields = identityFieldsFromAccount(role, account);
-    let user = null;
-    if (fields.email) {
-      // Verrou par courriel : deux rattachements concurrents du
-      // même courriel ne créent pas deux identités.
-      await db.run('SELECT pg_advisory_xact_lock(hashtext($1))', `identity:${fields.email}`);
-      const candidate = await db.get(
-        'SELECT * FROM users WHERE email = $1 FOR UPDATE',
-        fields.email,
-      );
-      if (candidate) {
-        const slot = await db.get(
-          'SELECT * FROM user_roles WHERE user_id = $1 AND role = $2',
+
+    if (!proven) {
+      return createIsolatedIdentity(db, role, account, grantedBy);
+    }
+
+    await db.run('SELECT pg_advisory_xact_lock(hashtext($1))', `identity:${fields.email}`);
+    let candidate = await db.get(
+      'SELECT * FROM users WHERE email = $1 FOR UPDATE',
+      fields.email,
+    );
+    if (candidate && !candidate.email_verified_at) {
+      // Identité créée par une demande non prouvée portant ce
+      // courriel : quarantainer ses comptes non prouvés, libérer
+      // le courriel et le mot de passe canonique, révoquer.
+      for (const [r, t] of Object.entries(ROLE_TABLES)) {
+        const rows = await db.all(
+          `SELECT * FROM ${t} WHERE user_id = $1 FOR UPDATE`,
           candidate.id,
-          role,
         );
-        const slotAccountId = slot ? slot[ROLE_ID_COLUMNS[role]] : null;
-        if (!slot || slotAccountId == null || slotAccountId === account.id) {
-          user = candidate;
+        for (const row of rows) {
+          if (!row.email_verified_at) {
+            await db.run(
+              'DELETE FROM user_roles WHERE user_id = $1 AND role = $2',
+              candidate.id, r,
+            );
+            await createIsolatedIdentity(db, r, row, 'quarantine');
+          }
         }
-        // Sinon : coexistence — on crée une identité distincte
-        // sans courriel (l'espace de l'autre compte n'est pas volé).
       }
+      const remaining = await db.get(
+        `SELECT (SELECT COUNT(*) FROM customers WHERE user_id = $1) +
+                (SELECT COUNT(*) FROM merchants WHERE user_id = $1) +
+                (SELECT COUNT(*) FROM couriers WHERE user_id = $1) AS n`,
+        candidate.id,
+      );
+      if (Number(remaining.n) === 0) {
+        await db.run(
+          `UPDATE users SET email = NULL, password_hash = NULL,
+             session_version = session_version + 1, updated_at = $1
+           WHERE id = $2`,
+          nowIso(), candidate.id,
+        );
+        candidate = null;
+      }
+    }
+
+    let user = null;
+    if (candidate) {
+      const slot = await db.get(
+        'SELECT * FROM user_roles WHERE user_id = $1 AND role = $2',
+        candidate.id, role,
+      );
+      const slotAccountId = slot ? slot[ROLE_ID_COLUMNS[role]] : null;
+      if (!slot || slotAccountId == null || slotAccountId === account.id) {
+        user = candidate;
+      }
+      // Sinon : espace déjà pris par un autre compte prouvé =
+      // coexistence isolée (l'espace de l'autre n'est pas volé).
     }
     if (!user) {
-      const taken = fields.email
-        ? await db.get('SELECT id FROM users WHERE email = $1', fields.email)
-        : null;
+      const taken = await db.get(
+        'SELECT id FROM users WHERE email = $1', fields.email,
+      );
       user = await insertUser(db, {
         ...fields,
         email: taken ? null : fields.email,
+        // Mot de passe canonique seulement depuis un compte
+        // éligible (approuvé/actif + courriel prouvé, S01).
+        password_hash: accountIsCredentialEligible(role, account)
+          ? fields.password_hash
+          : null,
       });
     } else {
-      // Compléter l'identité sans jamais écraser l'existant.
       const result = await db.run(
         `UPDATE users SET
            phone = COALESCE(phone, $1),
@@ -384,7 +562,9 @@ export async function linkAccountToIdentity(role, accountId, grantedBy = 'migrat
         fields.first_name,
         fields.last_name,
         fields.name,
-        fields.password_hash,
+        accountIsCredentialEligible(role, account)
+          ? fields.password_hash
+          : null,
         fields.email_verified_at,
         fields.phone_verified_at,
         fields.language,
@@ -396,8 +576,7 @@ export async function linkAccountToIdentity(role, accountId, grantedBy = 'migrat
     }
     await db.run(
       `UPDATE ${table} SET user_id = $1 WHERE id = $2`,
-      user.id,
-      account.id,
+      user.id, account.id,
     );
     await upsertUserRole(db, user.id, role, account.id, grantedBy);
     return user;
@@ -438,14 +617,16 @@ export async function ensureAdminIdentity() {
   });
 }
 
-/// Migration de démarrage : rattache tous les comptes historiques
-/// non encore rattachés, puis l'identité admin si configurée.
-/// Idempotente (rejouée à chaque démarrage sans effet de bord).
+/// Migration de démarrage : rattache tous les comptes
+/// historiques (preuve de courriel exigée, S01), met en
+/// quarantaine les rattachements non prouvés existants,
+/// synchronise les contacts vérifiés (S02), puis l'identité
+/// admin si configurée. Idempotente.
 export async function migrateIdentities() {
   const counts = {};
   for (const role of ['client', 'merchant', 'courier']) {
     const rows = await all(
-      `SELECT id FROM ${ROLE_TABLES[role]} WHERE user_id IS NULL ORDER BY id`,
+      `SELECT id FROM ${ROLE_TABLES[role]} ORDER BY id`,
     );
     counts[role] = 0;
     for (const row of rows) {
@@ -514,6 +695,8 @@ export async function buildSpaces(user) {
     spaces.push({
       role,
       status,
+      can_open: user.status !== 'suspended' &&
+        spaceCanOpenAccount(role, account, status),
       account_id: account?.id ?? null,
       label:
         role === 'merchant' && account?.name
@@ -676,11 +859,17 @@ identityRouter.post('/auth/v3/login', rateLimit({ max: 30 }), async (req, res) =
     ? await get('SELECT * FROM users WHERE email = $1', email)
     : null;
   let matchedHash = null;
-  if (user && user.status !== 'deleted' && password) {
+  if (user && user.status !== 'deleted' && user.email_verified_at && password) {
+    // S01 : mot de passe canonique (identité au courriel prouvé)
+    // et profils éligibles seulement — jamais une demande en
+    // attente, refusée ou suspendue.
     const hashes = [user.password_hash];
     const accounts = await loadLinkedAccounts(user.id);
-    for (const account of Object.values(accounts)) {
-      if (account?.password_hash) hashes.push(account.password_hash);
+    for (const [role, account] of Object.entries(accounts)) {
+      if (account?.password_hash &&
+          accountIsCredentialEligible(role, account)) {
+        hashes.push(account.password_hash);
+      }
     }
     for (const hash of hashes) {
       if (hash && bcrypt.compareSync(password, hash)) {
@@ -697,13 +886,26 @@ identityRouter.post('/auth/v3/login', rateLimit({ max: 30 }), async (req, res) =
   if (user.status === 'suspended') return fail(res, 403, 'account_suspended');
   let ready = user;
   if (user.password_hash !== matchedHash) {
-    const result = await run(
-      'UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3 RETURNING *',
-      matchedHash,
-      nowIso(),
-      user.id,
-    );
-    ready = result.rows[0];
+    // Convergence S02 : un seul mot de passe canonique, écrit sur
+    // l'identité et tous les profils, anciennes sessions révoquées
+    // (le jeton émis ci-dessous porte la nouvelle version).
+    await transaction(async (db) => {
+      await db.run(
+        `UPDATE users SET password_hash = $1,
+           session_version = session_version + 1, updated_at = $2
+         WHERE id = $3`,
+        matchedHash, nowIso(), user.id,
+      );
+      for (const t of Object.values(ROLE_TABLES)) {
+        await db.run(
+          `UPDATE ${t} SET password_hash = $1,
+             session_version = session_version + 1
+           WHERE user_id = $2`,
+          matchedHash, user.id,
+        );
+      }
+    });
+    ready = await get('SELECT * FROM users WHERE id = $1', user.id);
   }
   // Auto-réparation : identité du courriel admin configuré.
   if (normalizeEmail(process.env.ADMIN_EMAIL) === email) {
@@ -768,7 +970,7 @@ identityRouter.post('/auth/v3/switch', rateLimit({ max: 60 }), async (req, res) 
   const accounts = await loadLinkedAccounts(user.id);
   const account = accounts[space];
   const status = spaceStatusOf(space, account);
-  if (!account || !spaceCanOpen(space, status)) {
+  if (!account || !spaceCanOpenAccount(space, account, status)) {
     return fail(res, 403, 'space_not_active', { space, status });
   }
   const token =
@@ -838,6 +1040,13 @@ identityRouter.post('/auth/v3/become', rateLimit({ max: 20 }), async (req, res) 
   if (accounts[role]) return fail(res, 409, 'role_already_exists', { space: role });
   if (!user.email || !user.email_verified_at) {
     return fail(res, 403, 'email_required');
+  }
+  // S03 : devenir commerçant/livreur exige la double
+  // vérification complète (le client peut être créé en attente).
+  if (role !== 'client' && !user.phone_verified_at) {
+    return fail(res, 403, 'phone_verification_required', {
+      message: 'Vérifiez votre numéro de téléphone avant de continuer.',
+    });
   }
   const now = nowIso();
   // Mot de passe du compte historique : celui de l'identité, ou un
@@ -989,17 +1198,7 @@ identityRouter.post('/auth/v3/logout-all', async (req, res) => {
   if (!resolved) return;
   const { user } = resolved;
   if (user) {
-    await run(
-      'UPDATE users SET session_version = session_version + 1, updated_at = $1 WHERE id = $2',
-      nowIso(),
-      user.id,
-    );
-    for (const table of Object.values(ROLE_TABLES)) {
-      await run(
-        `UPDATE ${table} SET session_version = session_version + 1 WHERE user_id = $1`,
-        user.id,
-      );
-    }
+    await revokeAllLinkedSessions(user.id);
   }
   return res.json({ ok: true });
 });

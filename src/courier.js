@@ -16,6 +16,7 @@ import bcrypt from 'bcryptjs';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { all, get, run } from './db.js';
+import { identityStatusForAccount } from './identity-sync.js';
 import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import {
   isValidHandoverCode,
@@ -121,6 +122,10 @@ export async function requireCourier(req, res, next) {
     if (courier.status === 'refuse') {
       return res.status(403).json({ ok: false, error: 'courier_refused' });
     }
+    const identityStatus = await identityStatusForAccount(courier);
+    if (identityStatus === 'suspended' || identityStatus === 'deleted') {
+      return res.status(403).json({ ok: false, error: 'account_suspended' });
+    }
     req.courier = courier;
     return next();
   } catch {
@@ -135,6 +140,24 @@ async function loadAssignedOrder(orderId, courierId) {
   const order = await get('SELECT * FROM orders WHERE id = $1', orderId);
   if (!order || order.courier_id !== courierId) return null;
   return order;
+}
+
+/// Garde métier livreur (S03) : double vérification pour les
+/// livraisons/demandes/actions. Les anciens livreurs créés par
+/// l'admin sont vérifiés d'office (migration/admin).
+export function requireCourierBusiness(req, res, next) {
+  const c = req.courier;
+  if (!c?.email_verified_at || !c?.phone_verified_at) {
+    return res.status(403).json({
+      ok: false,
+      error: 'account_pending_verification',
+      needs: [
+        ...(!c?.email_verified_at ? ['email'] : []),
+        ...(!c?.phone_verified_at ? ['phone'] : []),
+      ],
+    });
+  }
+  return next();
 }
 
 export const courierRouter = Router();
@@ -187,7 +210,7 @@ courierRouter.get('/courier/me', requireCourier, (req, res) => {
 // GET /api/courier/deliveries — livraisons assignées à ce livreur,
 // en cours (pas terminées ni annulées). La cueillette sur place n'y
 // figure pas : seules les livraisons ont un livreur.
-courierRouter.get('/courier/deliveries', requireCourier, async (req, res) => {
+courierRouter.get('/courier/deliveries', requireCourier, requireCourierBusiness, async (req, res) => {
   const rows = await all(
     `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
             COALESCE(c.email, c.google_email) AS customer_email,
@@ -210,7 +233,7 @@ courierRouter.get('/courier/deliveries', requireCourier, async (req, res) => {
 // préparation/prêtes, demande posée, aucun livreur assigné. Sans
 // code de remise ni commission (défauts du sérialiseur). Une
 // demande acceptée par un autre livreur disparaît de la liste.
-courierRouter.get('/courier/requests', requireCourier, async (req, res) => {
+courierRouter.get('/courier/requests', requireCourier, requireCourierBusiness, async (req, res) => {
   const rows = await all(
     `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
             cr.username AS courier_name, m.name AS merchant_name
@@ -237,6 +260,7 @@ courierRouter.get('/courier/requests', requireCourier, async (req, res) => {
 courierRouter.post(
   '/courier/requests/:id/accept',
   requireCourier,
+  requireCourierBusiness,
   async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -282,7 +306,7 @@ courierRouter.post(
 // la commande passe en « en_livraison » (livreur en route) et
 // l'envoi de la position GPS peut commencer. Départ autorisé depuis
 // « en_preparation » ou « prete » (la collecte est faite ou en cours).
-courierRouter.post('/courier/deliveries/:id/start', requireCourier, async (req, res) => {
+courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCourierBusiness, async (req, res) => {
   const id = Number(req.params.id);
   const order = await loadAssignedOrder(id, req.courier.id);
   if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
@@ -311,7 +335,7 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, async (req, 
 // GPS (lat/lng) pendant une livraison en cours seulement. Une seule
 // ligne par commande, mise à jour à chaque envoi : le client ne voit
 // que la dernière position connue.
-courierRouter.post('/courier/deliveries/:id/position', requireCourier, async (req, res) => {
+courierRouter.post('/courier/deliveries/:id/position', requireCourier, requireCourierBusiness, async (req, res) => {
   const id = Number(req.params.id);
   const lat = Number(req.body?.lat);
   const lng = Number(req.body?.lng);
@@ -380,7 +404,7 @@ async function finalizeDelivery(order, { viaDropoff = false } = {}) {
 // est refusé ici). Le livreur ne reçoit jamais le code à 4 chiffres
 // dans ses charges utiles : c'est le client qui le lui donne à la
 // remise, de vive voix.
-courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, async (req, res) => {
+courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, requireCourierBusiness, async (req, res) => {
   const id = Number(req.params.id);
   const code = String(req.body?.handover_code || '').trim();
   if (!isValidHandoverCode(code)) {
@@ -414,7 +438,7 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, async (req
 // elle sert de preuve si le client ne donne pas son code, et elle
 // est visible par l'admin et par le client. L'envoi seul ne termine
 // pas la livraison : il faut ensuite appeler /confirm-dropoff.
-courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, (req, res) => {
+courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, requireCourierBusiness, (req, res) => {
   photoUpload.single('photo')(req, res, async (err) => {
     if (err) {
       const { status, body } = photoUploadError(err);
@@ -451,7 +475,7 @@ courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, (req
 // envoyée. La commande passe en « terminee » comme pour la
 // confirmation par code (total final fixé, position arrêtée, reçu
 // e-mail envoyé).
-courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, async (req, res) => {
+courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, requireCourierBusiness, async (req, res) => {
   const id = Number(req.params.id);
   const order = await loadAssignedOrder(id, req.courier.id);
   if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });

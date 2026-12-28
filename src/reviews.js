@@ -33,8 +33,8 @@ import { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { all, get, run, transaction } from './db.js';
-import { requireAuth } from './auth.js';
-import { requireMerchant } from './merchants.js';
+import { requireAuth, requireVerifiedCustomer } from './auth.js';
+import { requireMerchant, requireMerchantBusiness } from './merchants.js';
 import { requireCourier } from './courier.js';
 import { requireAdmin } from './admin.js';
 import { rateLimit } from './rate-limit.js';
@@ -507,6 +507,7 @@ export const reviewsRouter = Router();
 reviewsRouter.post(
   '/reviews/photos',
   requireAuth,
+  requireVerifiedCustomer,
   rateLimit({ max: 60 }),
   (req, res) => {
     photoUpload.single('photo')(req, res, (err) => {
@@ -535,6 +536,7 @@ reviewsRouter.post(
 reviewsRouter.get(
   '/reviews/eligibility/:orderId',
   requireAuth,
+  requireVerifiedCustomer,
   async (req, res) => {
     const orderId = Number(req.params.orderId);
     const empty = {
@@ -609,6 +611,7 @@ reviewsRouter.get(
 reviewsRouter.post(
   '/reviews',
   requireAuth,
+  requireVerifiedCustomer,
   rateLimit({ max: 30 }),
   async (req, res) => {
     const orderId = Number(req.body?.order_id);
@@ -759,6 +762,7 @@ reviewsRouter.post(
 reviewsRouter.patch(
   '/reviews/:id',
   requireAuth,
+  requireVerifiedCustomer,
   rateLimit({ max: 30 }),
   async (req, res) => {
     const id = Number(req.params.id);
@@ -820,7 +824,7 @@ reviewsRouter.patch(
 // plus ancien. Avis masqués exclus (modération : ils ne sont
 // visibles nulle part), avis signalés inclus. Même sérialisation
 // que les listes publiques.
-reviewsRouter.get('/reviews/mine', requireAuth, async (req, res) => {
+reviewsRouter.get('/reviews/mine', requireAuth, requireVerifiedCustomer, async (req, res) => {
   const rows = await all(
     `${REVIEW_SELECT}
      WHERE r.reviewer_id = $1 AND r.reviewer_role = 'client'
@@ -903,6 +907,7 @@ reviewsRouter.post(
 reviewsRouter.post(
   '/reviews/:id/report',
   requireAuth,
+  requireVerifiedCustomer,
   rateLimit({ max: 30 }),
   async (req, res) => {
     const id = Number(req.params.id);
@@ -1072,6 +1077,7 @@ reviewsRouter.get('/merchants/me/reviews', requireMerchant, async (req, res) => 
 reviewsRouter.patch(
   '/merchants/me/reviews/:id/reply',
   requireMerchant,
+  requireMerchantBusiness,
   rateLimit({ max: 60 }),
   async (req, res) => {
     const id = Number(req.params.id);
