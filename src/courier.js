@@ -12,12 +12,11 @@
 // Le jeton JWT porte `courier_id` (les jetons clients portent
 // `customer_id`) : un jeton client ne passe pas `requireCourier`.
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
 import { identityStatusForAccount } from './identity-sync.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, hashPassword, verifyPassword, newPasswordError } from './security.js';
 import {
   isClosedOrderStatus,
   isValidHandoverCode,
@@ -29,26 +28,26 @@ import {
   serializeOrdersWithItems,
   validateAmountCollected,
 } from './orders.js';
-import { sendOrderReceipt } from './email.js';
 import {
   photoUpload,
   photoUploadError,
   registerUploadedFile,
   validateUploadedPhoto,
 } from './photos.js';
+import { notifyTrackingLinkSms } from './notifications.js';
 import {
-  notifyCourierRequestAccepted,
-  notifyDropoff,
-  notifyTrackingLinkSms,
-  notifyOrderStatusChange,
-} from './notifications.js';
+  queueCourierRequestAccepted,
+  queueDropoff,
+  queueOrderStatus,
+  queueReceiptEmail,
+} from './outbox.js';
 import {
   isLoginBlocked,
   recordLoginFailure,
   resetLoginFailures,
   sessionVersionMatches,
 } from './verification.js';
-import { createRateLimiter, rateLimit } from './rate-limit.js';
+import { createPersistentRateLimiter, rateLimit } from './rate-limit.js';
 
 const JWT_EXPIRES_IN = '30d';
 // 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
@@ -172,7 +171,9 @@ export const courierRouter = Router();
 // Audit : le code de remise n'a que 4 chiffres — borner les essais
 // faux (10 / 15 min par livreur + commande) pour empêcher le
 // balayage des 9 000 combinaisons.
-const handoverAttempts = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+const handoverAttempts = createPersistentRateLimiter({
+  windowMs: 15 * 60 * 1000, max: 10, name: 'handover-code',
+});
 
 // POST /api/courier/login — connexion livreur (nom d'utilisateur +
 // mot de passe). Pas de code e-mail : les comptes sont créés par
@@ -182,18 +183,18 @@ courierRouter.post('/courier/login', rateLimit({ max: 30 }), async (req, res) =>
   const username = normalizeUsername(req.body?.username);
   const password = String(req.body?.password || '');
   const blockKey = `courier:${username}`;
-  if (isLoginBlocked(blockKey)) {
+  if (await isLoginBlocked(blockKey)) {
     return res.status(429).json({ ok: false, error: 'too_many_attempts' });
   }
   const courier = await get(
     'SELECT * FROM couriers WHERE username = $1',
     username,
   );
-  if (!courier || !bcrypt.compareSync(password, courier.password_hash)) {
-    recordLoginFailure(blockKey);
+  if (!courier || !(await verifyPassword(password, courier.password_hash))) {
+    await recordLoginFailure(blockKey);
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
   }
-  resetLoginFailures(blockKey);
+  await resetLoginFailures(blockKey);
   if (courier.status === 'suspendu') {
     return res.status(403).json({ ok: false, error: 'account_suspended' });
   }
@@ -338,12 +339,8 @@ courierRouter.post(
       throw err;
     }
     const full = await loadOrderWithItems(id, { includeCourierPay: true });
-    notifyCourierRequestAccepted(
-      full,
-      req.courier.name || req.courier.username,
-    ).catch((err) =>
-      console.error('[fcm] notifyCourierRequestAccepted :', err.message),
-    );
+    await queueCourierRequestAccepted(
+      full, req.courier.name || req.courier.username);
     // Lien de suivi partagé manuellement par le commerce ; envoi
     // SMS = phase SMS en dernier, hook sans envoi pour l'instant.
     notifyTrackingLinkSms(full).catch(() => {});
@@ -407,9 +404,7 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
   }
   const full = await loadOrderWithItems(id);
   // Livreur en route : le client est averti par notification push.
-  notifyOrderStatusChange(full, 'en_livraison').catch((err) =>
-    console.error('[fcm] notifyOrderStatusChange :', err.message),
-  );
+  await queueOrderStatus(full, 'en_livraison');
   return res.json({ ok: true, order: full });
 });
 
@@ -545,17 +540,13 @@ async function finalizeDelivery(order, {
       ? 'order_closed' : 'transition_invalid');
   }
   if (!order.receipt_email_sent_at) {
-    sendOrderReceipt(order.id).catch((err) => console.error('[receipt]', err.message));
+    await queueReceiptEmail(order.id);
   }
   const finished = await loadOrderWithItems(order.id);
   if (viaDropoff) {
-    notifyDropoff(finished).catch((err) =>
-      console.error('[fcm] notifyDropoff :', err.message),
-    );
+    await queueDropoff(finished);
   } else {
-    notifyOrderStatusChange(finished, 'terminee').catch((err) =>
-      console.error('[fcm] notifyOrderStatusChange :', err.message),
-    );
+    await queueOrderStatus(finished, 'terminee');
   }
   return finished;
 }
@@ -581,7 +572,7 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, requireCou
     return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
   }
   if (code !== order.handover_code) {
-    const attempt = handoverAttempts.check(`${req.courier.id}:${id}`);
+    const attempt = await handoverAttempts.check(`${req.courier.id}:${id}`);
     if (!attempt.allowed) {
       return res.status(429).json({
         ok: false,
@@ -595,7 +586,7 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, requireCou
   if (collected.error) {
     return res.status(400).json({ ok: false, error: collected.error });
   }
-  handoverAttempts.reset(`${req.courier.id}:${id}`);
+  await handoverAttempts.reset(`${req.courier.id}:${id}`);
   try {
     const finished = await finalizeDelivery(order, {
       courierId: req.courier.id,
@@ -617,7 +608,7 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, requireCou
 // elle sert de preuve si le client ne donne pas son code, et elle
 // est visible par l'admin et par le client. L'envoi seul ne termine
 // pas la livraison : il faut ensuite appeler /confirm-dropoff.
-courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, requireCourierBusiness, (req, res) => {
+courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, requireCourierBusiness, rateLimit({ max: 60 }), (req, res) => {
   photoUpload.single('photo')(req, res, async (err) => {
     if (err) {
       const { status, body } = photoUploadError(err);

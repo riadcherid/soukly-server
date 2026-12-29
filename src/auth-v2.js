@@ -33,11 +33,10 @@
 // inscriptions/changements passent à 12 caractères minimum.
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
 import { rateLimit } from './rate-limit.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, hashPassword, verifyPassword, newPasswordError } from './security.js';
 import {
   buildSecurityNotificationEmail,
   buildVerificationCodeEmail,
@@ -52,7 +51,8 @@ import {
   CODE_TTL_MS,
   MAX_CODES_PER_HOUR,
   RESEND_MIN_MS,
-  hashCode,
+  hashVerificationCode,
+  matchesVerificationCode,
   isLoginBlocked,
   maskEmail,
   recordLoginFailure,
@@ -74,7 +74,12 @@ import {
   getSetting,
   requireAdmin,
 } from './admin.js';
-import { notifyAccountDecision } from './notifications.js';
+import { queueAccountDecision } from './outbox.js';
+import {
+  anonymizeCustomerData,
+  countActiveCustomerOrders,
+  exportCustomerData,
+} from './privacy-actions.js';
 import { validateFullAddress } from './address.js';
 import { linkAccountToIdentity } from './identity.js';
 import {
@@ -213,9 +218,8 @@ export function validateV2Registration(body) {
   if (!isValidPhone(phone)) return { error: 'phone_invalid' };
 
   const password = String(body?.password || '');
-  if (password.length < PASSWORD_MIN_LENGTH) {
-    return { error: 'password_too_short' };
-  }
+  const pwError = newPasswordError(password, PASSWORD_MIN_LENGTH);
+  if (pwError) return { error: pwError };
   if (String(body?.password_confirmation || '') !== password) {
     return { error: 'password_confirmation_mismatch' };
   }
@@ -498,8 +502,8 @@ async function issueAuthCode({ channel, purpose, role, accountId, destination })
       role || null,
       accountId ?? null,
       destination,
-      hashCode(destination),
-      hashCode(code),
+      hashVerificationCode(destination),
+      hashVerificationCode(code),
       new Date(nowMs + CODE_TTL_MS).toISOString(),
       nowIso,
     );
@@ -563,7 +567,7 @@ async function verifyAuthCode({ channel, purpose, role, accountId, destination, 
   const candidate = String(code || '').trim();
   if (
     !/^\d{6}$/.test(candidate) ||
-    !timingSafeEqualHex(hashCode(candidate), row.code_hash)
+    !matchesVerificationCode(candidate, row.code_hash)
   ) {
     if (attempts >= CODE_MAX_ATTEMPTS) {
       await run(
@@ -778,7 +782,7 @@ authV2Router.post('/auth/v2/register', rateLimit({ max: 20 }), async (req, res) 
   }
 
   const now = new Date().toISOString();
-  const passwordHash = bcrypt.hashSync(fields.password, 10);
+  const passwordHash = await hashPassword(fields.password);
   let account;
   try {
     if (fields.role === 'client') {
@@ -1093,19 +1097,19 @@ authV2Router.post('/auth/v2/login', rateLimit({ max: 30 }), async (req, res) => 
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
   const blockKey = `${role}:${email}`;
-  if (isLoginBlocked(blockKey)) return fail(res, 429, 'too_many_attempts');
+  if (await isLoginBlocked(blockKey)) return fail(res, 429, 'too_many_attempts');
 
   const account = await findAccountByEmail(role, email);
   if (
     !account ||
     !account.password_hash ||
-    !bcrypt.compareSync(password, account.password_hash)
+    !(await verifyPassword(password, account.password_hash))
   ) {
-    recordLoginFailure(blockKey);
+    await recordLoginFailure(blockKey);
     await logSecurityEvent(role, account?.id ?? null, 'login_failed');
     return fail(res, 401, 'invalid_credentials');
   }
-  resetLoginFailures(blockKey);
+  await resetLoginFailures(blockKey);
 
   if (isSuspended(role, account)) {
     await logSecurityEvent(role, account.id, 'login_failed', {
@@ -1197,14 +1201,14 @@ authV2Router.post('/auth/v2/admin/login', rateLimit({ max: 20 }), async (req, re
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
   const blockKey = `admin:${email}`;
-  if (isLoginBlocked(blockKey)) return fail(res, 429, 'too_many_attempts');
+  if (await isLoginBlocked(blockKey)) return fail(res, 429, 'too_many_attempts');
   if (email !== config.email ||
-      !bcrypt.compareSync(password, config.password_hash)) {
-    recordLoginFailure(blockKey);
+      !(await verifyPassword(password, config.password_hash))) {
+    await recordLoginFailure(blockKey);
     await logSecurityEvent('admin', null, 'admin_login_failed');
     return fail(res, 401, 'invalid_credentials');
   }
-  resetLoginFailures(blockKey);
+  await resetLoginFailures(blockKey);
   const sent = await sendEmailCode({
     purpose: 'admin_mfa',
     role: 'admin',
@@ -1336,9 +1340,8 @@ authV2Router.post('/auth/v2/reset-password', rateLimit({ max: 30 }), async (req,
   if (!AUTH_ROLES.includes(role)) return fail(res, 400, 'role_invalid');
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
-  if (password.length < PASSWORD_MIN_LENGTH) {
-    return fail(res, 400, 'password_too_short');
-  }
+  const pwError = newPasswordError(password, PASSWORD_MIN_LENGTH);
+  if (pwError) return fail(res, 400, pwError);
   if (String(req.body?.password_confirmation || '') !== password) {
     return fail(res, 400, 'password_confirmation_mismatch');
   }
@@ -1354,7 +1357,7 @@ authV2Router.post('/auth/v2/reset-password', rateLimit({ max: 30 }), async (req,
     code: req.body?.code,
   });
   if (!verified.ok) return codeErrorResponse(res, verified);
-  const newHash = bcrypt.hashSync(password, 10);
+  const newHash = await hashPassword(password);
   // S01/S02 : le code courriel prouve le courriel ; mot de passe
   // canonique unique, toutes sessions révoquées, rattachement
   // prouvé à l'identité de ce courriel.
@@ -1378,27 +1381,28 @@ authV2Router.post('/auth/v2/reset-password', rateLimit({ max: 30 }), async (req,
 
 // --- Profil client authentifié (JWT client) ---
 
+// GET /api/auth/me/export — export des données personnelles du
+// client connecté (I02) : profil, commandes, avis, tickets.
+authV2Router.get('/auth/me/export', requireAuth, async (req, res) => {
+  const data = await exportCustomerData(req.customer.id);
+  if (!data) return fail(res, 404, 'account_not_found');
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({ ok: true, export: data });
+});
+
 // DELETE /api/auth/me — suppression du compte : anonymisation
-// sûre (les commandes gardent leur historique sans identité, Loi
-// 25), identifiants libérés, sessions invalidées, jetons
-// d'appareil retirés.
+// complète (I02, voir privacy-actions.js : identité, PII des
+// commandes, avis/messages/tickets, jetons, OAuth), sessions
+// invalidées. Refusée pendant des commandes actives (409).
 authV2Router.delete('/auth/me', requireAuth, async (req, res) => {
   const id = req.customer.id;
-  await run(
-    `UPDATE customers SET
-       name = 'Compte supprimé', first_name = NULL, last_name = NULL,
-       username = NULL, email = NULL, google_email = NULL,
-       apple_sub = NULL, phone = NULL, password_hash = NULL,
-       bio = NULL, address = NULL, postal_code = NULL,
-       photo_key = NULL, account_status = 'deleted',
-       session_version = session_version + 1
-     WHERE id = $1`,
-    id,
-  );
-  await run(
-    `DELETE FROM device_tokens WHERE owner_type = 'client' AND owner_id = $1`,
-    id,
-  );
+  const active = await countActiveCustomerOrders(id);
+  if (active > 0) {
+    return fail(res, 409, 'active_orders_exist', {
+      active_orders: active,
+    });
+  }
+  await transaction((db) => anonymizeCustomerData(db, id));
   await logSecurityEvent('client', id, 'account_deleted');
   return res.json({ ok: true, deleted: true });
 });
@@ -1661,7 +1665,7 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
         : 'status_changed';
     await logSecurityEvent(role, id, event, status ? { status } : {});
     if (status && status !== account.status) {
-      notifyAccountDecision('merchant', id, status).catch(() => {});
+      await queueAccountDecision('merchant', id, status);
     }
     return res.json({
       ok: true,
@@ -1694,7 +1698,7 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
         : 'status_changed';
     await logSecurityEvent(role, id, event, { status: nextStatus });
     if (nextStatus !== (account.status || 'approuve')) {
-      notifyAccountDecision('courier', id, nextStatus).catch(() => {});
+      await queueAccountDecision('courier', id, nextStatus);
     }
     return res.json({
       ok: true,

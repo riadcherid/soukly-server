@@ -542,29 +542,42 @@ export async function sendOrderReceipt(orderId) {
       items,
       customerName: order.customer_name,
     });
-    // Audit : réserver l'envoi ATOMIQUEMENT avant d'envoyer — deux
-    // déclencheurs concurrents (admin + livreur) ne peuvent plus
-    // envoyer le reçu deux fois. Échec d'envoi = réservation
-    // retirée pour permettre un renvoi.
+    // I01 : réserver l'envoi ATOMIQUEMENT avant d'envoyer (deux
+    // déclencheurs concurrents n'envoient pas deux fois), mais la
+    // réservation (receipt_email_claimed_at) est DISTINCTE de
+    // l'envoi réussi (receipt_email_sent_at, posé seulement après
+    // sendMail). Un crash entre les deux laisse une réservation
+    // périmée (> 15 min) reprenable par le worker outbox, jamais un
+    // reçu faussement « envoyé ». Échec = réservation retirée.
     const now = new Date().toISOString();
+    const staleBefore = new Date(Date.now() - 15 * 60 * 1000).toISOString();
     const claimed = await run(
-      `UPDATE orders SET receipt_email_sent_at = $1
-       WHERE id = $2 AND receipt_email_sent_at IS NULL RETURNING id`,
-      now, orderId,
+      `UPDATE orders SET receipt_email_claimed_at = $1
+        WHERE id = $2 AND receipt_email_sent_at IS NULL
+          AND (receipt_email_claimed_at IS NULL
+               OR receipt_email_claimed_at < $3)
+        RETURNING id`,
+      now, orderId, staleBefore,
     );
     if (claimed.rows.length === 0) {
-      return { ok: false, sent: false, reason: 'already_sent' };
+      return { ok: false, sent: false, reason: 'already_claimed' };
     }
     try {
       await sendMail({ settings, to, subject: mail.subject, text: mail.text, html: mail.html });
     } catch (err) {
       await run(
-        `UPDATE orders SET receipt_email_sent_at = NULL
-         WHERE id = $1 AND receipt_email_sent_at = $2`,
+        `UPDATE orders SET receipt_email_claimed_at = NULL
+          WHERE id = $1 AND receipt_email_claimed_at = $2`,
         orderId, now,
       );
       throw err;
     }
+    await run(
+      `UPDATE orders
+          SET receipt_email_sent_at = $1, receipt_email_claimed_at = NULL
+        WHERE id = $2`,
+      new Date().toISOString(), orderId,
+    );
     console.log(`[receipt] reçu envoyé pour la commande n° ${orderId}`);
     return { ok: true, sent: true, sent_at: now, to };
   } catch (err) {

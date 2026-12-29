@@ -333,6 +333,16 @@ export async function registerDeviceToken(
   }
   const now = new Date().toISOString();
   const safeSound = isValidNotificationSound(sound) ? sound : 'default';
+  // I01 : changement de compte sur le même appareil — le jeton est
+  // retiré aux AUTRES comptes du même rôle (l'ancien compte ne
+  // reçoit plus les notifications du nouveau). Les autres rôles du
+  // même téléphone (multirôle) gardent leur ligne.
+  await run(
+    `DELETE FROM device_tokens
+      WHERE token = $1 AND owner_type = $2
+        AND owner_id IS DISTINCT FROM $3`,
+    token, ownerType, ownerId,
+  );
   await run(
     `INSERT INTO device_tokens
        (owner_type, owner_id, token, platform, sound, created_at, updated_at)
@@ -407,8 +417,35 @@ export async function listDeviceTokens() {
 // Notifications par destinataire (ne lèvent jamais)
 // ---------------------------------------------------------------------------
 
-export async function notifyCustomer(customerId, { title, body, data }) {
+/// Préférences client (v31) respectées côté serveur (I01) : les
+/// alertes de suivi de commande (order_updates) sont coupées si le
+/// client les a désactivées ; les messages du livreur passent
+/// toujours (conversation en cours). Promotions : aucun envoi
+/// aujourd'hui, opt-in déjà stocké.
+export async function customerWantsOrderUpdates(customerId) {
   try {
+    const row = await get(
+      'SELECT notification_preferences FROM customers WHERE id = $1',
+      customerId,
+    );
+    let prefs = row?.notification_preferences;
+    if (typeof prefs === 'string') {
+      try { prefs = JSON.parse(prefs); } catch { prefs = null; }
+    }
+    return prefs?.order_updates !== false;
+  } catch {
+    return true;
+  }
+}
+
+export async function notifyCustomer(
+  customerId, { title, body, data, category = 'order_updates' },
+) {
+  try {
+    if (category === 'order_updates' &&
+        !(await customerWantsOrderUpdates(customerId))) {
+      return { attempted: 0, sent: 0, skipped: 'preference' };
+    }
     const tokens = await tokensForOwner('client', customerId);
     if (tokens.length === 0) {
       console.log('[fcm] aucun jeton client pour', customerId);
@@ -796,6 +833,7 @@ export async function notifyOrderMessage(order, from, body) {
     title: messageNotificationTitle(from),
     body: messageNotificationBody(body),
     data,
+    category: 'message',
   };
   if (from === 'courier') {
     if (order.customer_id == null) return { attempted: 0, sent: 0 };

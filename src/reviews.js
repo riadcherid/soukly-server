@@ -318,19 +318,26 @@ function jsonArray(value) {
 }
 
 /// Sérialise une ligne reviews (jointe avec l'auteur et le libellé
-/// de la cible, voir REVIEW_SELECT) dans la forme du contrat.
-/// Options : anonymize (espace livreur : ni nom ni id d'auteur),
-/// fullName (admin : nom complet au lieu de prénom + initiale).
-export function serializeReview(row, { anonymize = false, fullName = false } = {}) {
+/// de la cible, voir REVIEW_SELECT).
+/// B06 — DTO par audience :
+/// - 'public' (défaut, listes publiques/commerce/livreur) :
+///   minimal, SANS order_id, reviewer_id ni photo_keys (identifiants
+///   internes et clés de fichiers ne sortent pas) ;
+/// - 'owner' (l'auteur : /reviews/mine, éligibilité, réponse à son
+///   propre envoi) : + order_id, photo_keys (pour éditer), statut et
+///   motif de modération ;
+/// - 'admin' : tout, nom complet.
+/// anonymize (espace livreur) retire aussi le nom.
+export function serializeReview(
+  row,
+  { anonymize = false, fullName = false, audience = 'public' } = {},
+) {
   const tags = jsonArray(row.tags).filter((t) => typeof t === 'string');
   const photoKeys = jsonArray(row.photos).filter(
     (k) => typeof k === 'string',
   );
-  return {
+  const base = {
     review_id: row.id,
-    order_id: row.order_id,
-    reviewer_id: anonymize ? null : row.reviewer_id,
-    reviewer_role: row.reviewer_role,
     reviewer_name: anonymize
       ? null
       : fullName
@@ -346,16 +353,55 @@ export function serializeReview(row, { anonymize = false, fullName = false } = {
       .map((code) => reviewTagLabel(row.target_type, code))
       .filter(Boolean),
     photos: photoKeys.map((key) => photoUrl(key)),
-    photo_keys: photoKeys,
     merchant_reply: row.merchant_reply || null,
     merchant_reply_at: row.merchant_reply_at || null,
-    moderation_status: row.moderation_status,
-    reports_count: Number(row.reports_count || 0),
     verified_purchase: true,
     created_at: row.created_at,
     updated_at: row.updated_at,
     editable_until: editableUntil(row.created_at),
   };
+  if (audience === 'public') return base;
+  return {
+    ...base,
+    order_id: row.order_id,
+    reviewer_id: anonymize ? null : row.reviewer_id,
+    reviewer_role: row.reviewer_role,
+    photo_keys: photoKeys,
+    moderation_status: row.moderation_status,
+    moderation_reason: row.moderation_reason || null,
+    reports_count: Number(row.reports_count || 0),
+  };
+}
+
+/// Produits RÉELLEMENT livrés d'une commande (B06) — source unique
+/// partagée par l'éligibilité et la validation d'envoi :
+/// - ligne collectée (ou encore « à collecter » sur une commande
+///   terminée : le commerce n'a pas marqué la collecte, le produit
+///   est présumé livré) → le produit commandé ;
+/// - ligne manquante AVEC remplacement → le produit de
+///   remplacement seulement (pas l'original jamais reçu) ;
+/// - ligne manquante sans remplacement → rien ;
+/// - ligne manuelle (product_id NULL) → rien (pas un produit du
+///   catalogue acheté).
+/// Renvoie [{ id, name }] dédupliqués.
+export function deliveredProducts(itemRows) {
+  const byId = new Map();
+  for (const item of itemRows || []) {
+    let id = null;
+    let name = null;
+    if (item.status === 'manquant') {
+      if (item.replacement_product_id != null) {
+        id = item.replacement_product_id;
+        name = item.replacement_product_name || item.replacement_name ||
+          null;
+      }
+    } else if (item.product_id != null) {
+      id = item.product_id;
+      name = item.product_name || item.name || null;
+    }
+    if (id != null && !byId.has(id)) byId.set(id, { id, name });
+  }
+  return [...byId.values()];
 }
 
 /// Drapeaux « suspect » d'un avis (règles en tête de fichier).
@@ -501,7 +547,7 @@ function parseLimitOffset(query, { defaultLimit = 20, maxLimit = 100 } = {}) {
 }
 
 /// Relit des avis par id (forme sérialisée), dans l'ordre demandé.
-async function serializedReviewsByIds(ids) {
+async function serializedReviewsByIds(ids, audience = 'owner') {
   if (ids.length === 0) return [];
   const rows = await all(
     `${REVIEW_SELECT} WHERE r.id = ANY($1::int[])`,
@@ -511,7 +557,7 @@ async function serializedReviewsByIds(ids) {
   return ids
     .map((id) => byId.get(id))
     .filter(Boolean)
-    .map((row) => serializeReview(row));
+    .map((row) => serializeReview(row, { audience }));
 }
 
 export const reviewsRouter = Router();
@@ -588,16 +634,19 @@ reviewsRouter.get(
           order.courier_id,
         )
       : null;
-    const productRows = await all(
-      `SELECT DISTINCT ON (oi.product_id)
-         oi.product_id AS id,
-         COALESCE(oi.product_name, p.name) AS name
-       FROM order_items oi
-       LEFT JOIN products p ON p.id = oi.product_id
-       WHERE oi.order_id = $1 AND oi.product_id IS NOT NULL
-       ORDER BY oi.product_id, oi.id`,
+    const itemRows = await all(
+      `SELECT oi.product_id, oi.status, oi.replacement_product_id,
+              COALESCE(oi.product_name, p.name) AS product_name,
+              COALESCE(oi.replacement_product_name, rp.name)
+                AS replacement_product_name
+         FROM order_items oi
+         LEFT JOIN products p ON p.id = oi.product_id
+         LEFT JOIN products rp ON rp.id = oi.replacement_product_id
+        WHERE oi.order_id = $1
+        ORDER BY oi.id`,
       orderId,
     );
+    const productRows = deliveredProducts(itemRows);
     const myRows = await all(
       `${REVIEW_SELECT}
        WHERE r.order_id = $1 AND r.reviewer_id = $2
@@ -618,7 +667,8 @@ reviewsRouter.get(
           : null,
         products: productRows.map((row) => ({ id: row.id, name: row.name })),
       },
-      my_reviews: myRows.map((row) => serializeReview(row)),
+      my_reviews: myRows.map((row) =>
+        serializeReview(row, { audience: 'owner' })),
     });
   },
 );
@@ -695,11 +745,13 @@ reviewsRouter.post(
           throw err;
         }
         const itemRows = await tx.all(
-          `SELECT DISTINCT product_id FROM order_items
-           WHERE order_id = $1 AND product_id IS NOT NULL`,
+          `SELECT product_id, status, replacement_product_id
+             FROM order_items WHERE order_id = $1`,
           orderId,
         );
-        const productIds = new Set(itemRows.map((row) => row.product_id));
+        // B06 : seuls les produits réellement livrés sont notables.
+        const productIds = new Set(
+          deliveredProducts(itemRows).map((row) => row.id));
         const ids = [];
         for (const { target_type, target_id, fields } of parsed) {
           const validTarget =
@@ -850,20 +902,25 @@ reviewsRouter.patch(
 
 // GET /api/reviews/mine — tous les avis du client connecté
 // (v31, « Mes évaluations » de Mon compte), du plus récent au
-// plus ancien. Avis masqués exclus (modération : ils ne sont
-// visibles nulle part), avis signalés inclus. Même sérialisation
-// que les listes publiques.
+// plus ancien. B06 : les avis MASQUÉS sont inclus pour leur
+// auteur, avec moderation_status + moderation_reason (recours
+// possible via le support) ; ils restent exclus de toutes les
+// listes publiques et moyennes.
 reviewsRouter.get('/reviews/mine', requireAuth, requireVerifiedCustomer, async (req, res) => {
+  const { limit, offset } = parseLimitOffset(req.query, {
+    defaultLimit: 100, maxLimit: 200,
+  });
   const rows = await all(
     `${REVIEW_SELECT}
      WHERE r.reviewer_id = $1 AND r.reviewer_role = 'client'
-       AND r.moderation_status <> 'masque'
-     ORDER BY r.created_at DESC, r.id DESC`,
-    req.customer.id,
+     ORDER BY r.created_at DESC, r.id DESC
+     LIMIT $2 OFFSET $3`,
+    req.customer.id, limit, offset,
   );
   return res.json({
     ok: true,
-    reviews: rows.map((row) => serializeReview(row)),
+    reviews: rows.map((row) =>
+      serializeReview(row, { audience: 'owner' })),
   });
 });
 
@@ -1145,7 +1202,7 @@ reviewsRouter.patch(
     if (result.rows.length === 0) {
       return res.status(404).json({ ok: false, error: 'review_not_found' });
     }
-    const [review] = await serializedReviewsByIds([id]);
+    const [review] = await serializedReviewsByIds([id], 'public');
     return res.json({ ok: true, review });
   },
 );
@@ -1225,7 +1282,7 @@ const SUSPICIOUS_CONTEXT = `
 
 function adminReview(row) {
   return {
-    ...serializeReview(row, { fullName: true }),
+    ...serializeReview(row, { fullName: true, audience: 'admin' }),
     suspicious_flags: suspiciousFlags(row, {
       author_count_24h: row.author_count_24h,
       duplicate_comment_count: row.duplicate_comment_count,
@@ -1328,10 +1385,13 @@ adminReviewsRouter.patch(
     const updated = await transaction(async (tx) => {
       const result = await tx.run(
         `UPDATE reviews
-         SET moderation_status = $1, updated_at = $2
-         WHERE id = $3
+         SET moderation_status = $1,
+             moderation_reason = $2,
+             updated_at = $3
+         WHERE id = $4
          RETURNING id`,
         status,
+        action === 'hide' ? reason : null,
         nowIso,
         id,
       );

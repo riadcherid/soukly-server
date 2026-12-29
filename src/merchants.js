@@ -29,14 +29,17 @@
 // 4 derniers chiffres seulement), ni journalisé.
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { all, get, run } from './db.js';
 import { identityStatusForAccount } from './identity-sync.js';
 import { rateLimit } from './rate-limit.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
-import { handleDescribePhoto, requireAdmin } from './admin.js';
-import { notifyAccountDecision } from './notifications.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, hashPassword, verifyPassword, newPasswordError, secretStrength } from './security.js';
+import {
+  handleDescribePhoto,
+  requireAdmin,
+  verifyDangerPassword,
+} from './admin.js';
+import { queueAccountDecision } from './outbox.js';
 import { isValidEmail, normalizeEmail } from './email.js';
 import { haversineKm } from './fees.js';
 import {
@@ -180,22 +183,31 @@ export const MERCHANT_VERIFIED_SQL = `(
 )`;
 
 // Chiffrement du numéro de compte : AES-256-GCM, clé dérivée par
-// HKDF d'un secret d'environnement. Clé dédiée préférée
-// (MERCHANT_BANK_ENCRYPTION_KEY) ; à défaut, JWT_SECRET existant
-// (dérivation séparée par domaine, jamais la clé JWT telle quelle).
-// Limite assumée : si JWT_SECRET change, les comptes chiffrés avec
-// l'ancien secret deviennent illisibles (le commerce devra
-// ressaisir son numéro) — définir la clé dédiée avant les vrais
-// versements. Sans aucun secret utilisable, on refuse de stocker
-// le numéro plutôt que de le garder en clair.
-function bankEncryptionKey(secret) {
-  const material =
-    secret ??
-    process.env.MERCHANT_BANK_ENCRYPTION_KEY ??
-    (process.env.JWT_SECRET && process.env.JWT_SECRET !== 'dev-secret-change-me'
-      ? process.env.JWT_SECRET
-      : null);
-  if (!material) return null;
+// HKDF d'un secret d'environnement, VERSIONNÉE (S07) :
+// - « v2:… » = clé dédiée MERCHANT_BANK_ENCRYPTION_KEY (robuste) ;
+// - « v1:… » = ancien format (clé dédiée ancienne ou dérivée de
+//   JWT_SECRET) — toujours déchiffrable tant que le secret source
+//   existe, jamais réécrit de force.
+// Rotation préparée sans destruction : définir la clé dédiée, puis
+// POST /api/admin/merchants/bank-encryption/migrate (mot de passe
+// Zone dangereuse) rechiffre v1 → v2 ligne par ligne ; les lignes
+// illisibles sont comptées et laissées intactes. Ne JAMAIS changer
+// JWT_SECRET avant cette migration si des v1 existent.
+// Sans aucun secret utilisable, on refuse de stocker le numéro
+// plutôt que de le garder en clair.
+function bankKeyMaterial(secret, env = process.env) {
+  if (secret != null) return { material: String(secret), version: 'v1' };
+  const dedicated = String(env.MERCHANT_BANK_ENCRYPTION_KEY || '');
+  if (dedicated && secretStrength(dedicated) !== 'invalid') {
+    return { material: dedicated, version: 'v2' };
+  }
+  if (env.JWT_SECRET && env.JWT_SECRET !== 'dev-secret-change-me') {
+    return { material: env.JWT_SECRET, version: 'v1' };
+  }
+  return null;
+}
+
+function deriveBankKey(material) {
   return Buffer.from(
     crypto.hkdfSync(
       'sha256',
@@ -207,11 +219,18 @@ function bankEncryptionKey(secret) {
   );
 }
 
-/// Chiffre un numéro de compte → « v1:<iv>:<tag>:<cipher> » (base64),
-/// ou null si aucun secret d'environnement n'est disponible.
+/// Version de chiffrement qui serait utilisée maintenant
+/// ('v2' clé dédiée, 'v1' repli JWT, null aucun secret).
+export function bankEncryptionVersion(env = process.env) {
+  return bankKeyMaterial(null, env)?.version || null;
+}
+
+/// Chiffre un numéro de compte → « v1|v2:<iv>:<tag>:<cipher> »
+/// (base64), ou null si aucun secret d'environnement disponible.
 export function encryptBankAccountNumber(accountNumber, secret) {
-  const key = bankEncryptionKey(secret);
-  if (!key) return null;
+  const source = bankKeyMaterial(secret);
+  if (!source) return null;
+  const key = deriveBankKey(source.material);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([
@@ -220,34 +239,100 @@ export function encryptBankAccountNumber(accountNumber, secret) {
   ]);
   const tag = cipher.getAuthTag();
   return [
-    'v1',
+    source.version,
     iv.toString('base64'),
     tag.toString('base64'),
     encrypted.toString('base64'),
   ].join(':');
 }
 
-/// Déchiffre (usage interne futur : versements). Jamais exposé par
-/// l'API. Renvoie null si format/clé invalides.
+/// Déchiffre (usage interne : versements, migration). Jamais exposé
+/// par l'API. Essaie la clé dédiée puis le repli JWT (les v1
+/// historiques ont pu être chiffrés avec l'une ou l'autre).
+/// Renvoie null si format/clés invalides.
 export function decryptBankAccountNumber(ciphertext, secret) {
-  const key = bankEncryptionKey(secret);
-  if (!key || typeof ciphertext !== 'string') return null;
+  if (typeof ciphertext !== 'string') return null;
   const parts = ciphertext.split(':');
-  if (parts.length !== 4 || parts[0] !== 'v1') return null;
-  try {
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm',
-      key,
-      Buffer.from(parts[1], 'base64'),
-    );
-    decipher.setAuthTag(Buffer.from(parts[2], 'base64'));
-    return Buffer.concat([
-      decipher.update(Buffer.from(parts[3], 'base64')),
-      decipher.final(),
-    ]).toString('utf8');
-  } catch {
-    return null;
+  if (parts.length !== 4 || !['v1', 'v2'].includes(parts[0])) return null;
+  const materials = secret != null
+    ? [String(secret)]
+    : [
+        process.env.MERCHANT_BANK_ENCRYPTION_KEY,
+        process.env.JWT_SECRET !== 'dev-secret-change-me'
+          ? process.env.JWT_SECRET : null,
+      ].filter(Boolean);
+  for (const material of materials) {
+    try {
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        deriveBankKey(material),
+        Buffer.from(parts[1], 'base64'),
+      );
+      decipher.setAuthTag(Buffer.from(parts[2], 'base64'));
+      return Buffer.concat([
+        decipher.update(Buffer.from(parts[3], 'base64')),
+        decipher.final(),
+      ]).toString('utf8');
+    } catch {
+      // Essayer le matériau suivant.
+    }
   }
+  return null;
+}
+
+/// Rechiffre un ciphertext vers la version courante (v2 si clé
+/// dédiée). { status: 'migrated'|'already_current'|'failed'|
+/// 'skipped', ciphertext? } — jamais destructif : en cas d'échec
+/// l'original est conservé tel quel par l'appelant.
+export function reencryptBankAccountNumber(ciphertext) {
+  if (bankEncryptionVersion() !== 'v2') {
+    return { status: 'skipped', reason: 'dedicated_key_not_configured' };
+  }
+  if (typeof ciphertext === 'string' && ciphertext.startsWith('v2:') &&
+      decryptBankAccountNumber(ciphertext) != null) {
+    return { status: 'already_current' };
+  }
+  const plain = decryptBankAccountNumber(ciphertext);
+  if (plain == null) return { status: 'failed' };
+  const next = encryptBankAccountNumber(plain);
+  if (!next || decryptBankAccountNumber(next) !== plain) {
+    return { status: 'failed' };
+  }
+  return { status: 'migrated', ciphertext: next };
+}
+
+/// Migration de chiffrement préparée (S07) : rechiffre toutes les
+/// lignes v1 lisibles vers v2, compte le reste sans y toucher.
+/// À lancer par l'admin APRÈS avoir défini la clé dédiée, AVANT
+/// toute rotation de JWT_SECRET.
+export async function migrateMerchantBankEncryption() {
+  const rows = await all(
+    `SELECT id, bank_account_ciphertext FROM merchants
+      WHERE bank_account_ciphertext IS NOT NULL
+        AND bank_account_ciphertext <> ''`,
+  );
+  const counters = {
+    total: rows.length, migrated: 0, already_current: 0,
+    failed: 0, skipped: 0,
+  };
+  for (const row of rows) {
+    const result = reencryptBankAccountNumber(row.bank_account_ciphertext);
+    if (result.status === 'migrated') {
+      await run(
+        `UPDATE merchants SET bank_account_ciphertext = $1
+          WHERE id = $2 AND bank_account_ciphertext = $3`,
+        result.ciphertext, row.id, row.bank_account_ciphertext,
+      );
+      counters.migrated += 1;
+    } else if (result.status === 'already_current') {
+      counters.already_current += 1;
+    } else if (result.status === 'skipped') {
+      counters.skipped += 1;
+    } else {
+      counters.failed += 1;
+    }
+  }
+  return counters;
 }
 
 function digitsOnly(value) {
@@ -512,9 +597,8 @@ export function validateMerchantRegistration(body) {
     return { error: 'phone_invalid' };
   }
   if (!isValidEmail(fields.email)) return { error: 'email_invalid' };
-  if (fields.password.length < PASSWORD_MIN_LENGTH) {
-    return { error: 'password_too_short' };
-  }
+  const pwError = newPasswordError(fields.password, PASSWORD_MIN_LENGTH);
+  if (pwError) return { error: pwError };
   if (fields.description.length > 500) return { error: 'description_too_long' };
   if (
     fields.delivery_radius_km != null &&
@@ -863,7 +947,7 @@ merchantsRouter.post('/merchants/register', rateLimit({ max: 20 }), async (req, 
     fields.country,
     fields.phone,
     fields.email,
-    bcrypt.hashSync(fields.password, 10),
+    await hashPassword(fields.password),
     fields.opening_hours,
     fields.delivery_radius_km,
       fields.latitude,
@@ -890,15 +974,15 @@ merchantsRouter.post('/merchants/login', rateLimit({ max: 30 }), async (req, res
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
   const blockKey = `merchant:${email}`;
-  if (isLoginBlocked(blockKey)) {
+  if (await isLoginBlocked(blockKey)) {
     return res.status(429).json({ ok: false, error: 'too_many_attempts' });
   }
   const merchant = await get('SELECT * FROM merchants WHERE email = $1', email);
-  if (!merchant || !bcrypt.compareSync(password, merchant.password_hash)) {
-    recordLoginFailure(blockKey);
+  if (!merchant || !(await verifyPassword(password, merchant.password_hash))) {
+    await recordLoginFailure(blockKey);
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
   }
-  resetLoginFailures(blockKey);
+  await resetLoginFailures(blockKey);
   if (merchant.status === 'en_attente') {
     return res.status(403).json({ ok: false, error: 'merchant_pending' });
   }
@@ -969,6 +1053,22 @@ merchantsRouter.put('/merchants/me/profile', requireMerchant, async (req, res) =
      WHERE id = $${params.length} RETURNING *`,
     ...params,
   );
+  // S07 : journal des modifications bancaires (noms de champs
+  // seulement, jamais de valeur) — les versements futurs pourront
+  // exiger une confirmation renforcée (step-up v37).
+  const bankFields = Object.keys(updates).filter((k) =>
+    k.startsWith('bank_'));
+  if (bankFields.length > 0) {
+    await run(
+      `INSERT INTO security_events
+         (role, account_id, event, metadata, created_at)
+       VALUES ('merchant', $1, 'bank_details_updated', $2::jsonb, $3)`,
+      req.merchant.id,
+      JSON.stringify({ fields: bankFields }),
+      new Date().toISOString(),
+    ).catch((err) =>
+      console.error('[merchant] journal banque :', err.message));
+  }
   const merchant = adminMerchant(result.rows[0]);
   return res.json({
     ok: true,
@@ -1023,7 +1123,7 @@ merchantsRouter.get('/merchants/me/categories', requireMerchant, async (req, res
 // champ `photo`, JPEG/PNG/WebP, 5 Mo max, même infra que l'admin).
 // Réponse : { ok, image_key, mime_type, size } ; passer ensuite
 // image_key à la création / modification du produit.
-merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, (req, res) => {
+merchantsRouter.post('/merchants/me/upload-photo', requireMerchant, rateLimit({ max: 60 }), (req, res) => {
   photoUpload.single('photo')(req, res, async (err) => {
     if (err) {
       const { status, body } = photoUploadError(err);
@@ -1366,7 +1466,31 @@ adminMerchantsRouter.patch('/merchants/:id', async (req, res) => {
     return res.status(404).json({ ok: false, error: 'merchant_not_found' });
   }
   if (updates.status) {
-    notifyAccountDecision('merchant', id, updates.status).catch(() => {});
+    await queueAccountDecision('merchant', id, updates.status);
   }
   return res.json({ ok: true, merchant: adminMerchant(result.rows[0]) });
 });
+
+// POST /api/admin/merchants/bank-encryption/migrate — migration
+// de chiffrement bancaire v1 → v2 (S07). Exige le mot de passe
+// Zone dangereuse ; sans clé dédiée configurée, ne touche à rien
+// et le dit. Réponse : compteurs seulement, aucune donnée bancaire.
+adminMerchantsRouter.post(
+  '/merchants/bank-encryption/migrate',
+  async (req, res) => {
+    const check = await verifyDangerPassword(req.body?.danger_password);
+    if (!check.ok) {
+      return res.status(403).json({ ok: false, error: check.error });
+    }
+    if (bankEncryptionVersion() !== 'v2') {
+      return res.status(409).json({
+        ok: false,
+        error: 'dedicated_key_not_configured',
+        message: 'Définir MERCHANT_BANK_ENCRYPTION_KEY (32+ caractères) ' +
+          'dans l’environnement avant la migration.',
+      });
+    }
+    const counters = await migrateMerchantBankEncryption();
+    return res.json({ ok: true, ...counters });
+  },
+);

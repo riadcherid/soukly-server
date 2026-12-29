@@ -330,7 +330,12 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS tax_exempt BOOLEAN NOT NULL DEFAUL
 --    lignes) : la marge historique reste exacte même si le prix
 --    d'achat du produit change ensuite.
 ALTER TABLE products ADD COLUMN IF NOT EXISTS purchase_price_cents INTEGER NOT NULL DEFAULT 0;
-UPDATE products SET purchase_price_cents = price_cents WHERE purchase_price_cents = 0;
+-- I02 (2026-12-28) : NE PLUS recopier price_cents dans
+-- purchase_price_cents à chaque démarrage quand il vaut 0 — 0 est
+-- une valeur métier légitime (« prix d'achat inconnu / gratuit »)
+-- fixée par l'admin, pas un trou à remplir. Le remplissage
+-- historique de la v0.7.14 a déjà eu lieu en production ; les
+-- nouveaux produits reçoivent leur prix d'achat au seed/admin.
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS purchase_price_cents INTEGER;
 
 -- 2) Code de remise à 4 chiffres (décision de Riad, 2026-11-19) :
@@ -1331,3 +1336,141 @@ CREATE INDEX IF NOT EXISTS idx_support_tickets_customer
   ON support_tickets (customer_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_support_tickets_status
   ON support_tickets (status, id DESC);
+
+-- =====================================================================
+-- Lot P1 audit ChatGPT 2026-12-28 (S06, B05, B06, S07, I01, I02)
+-- serveur 0.9.3. Additif et idempotent, rejoué à chaque démarrage
+-- sous advisory lock (voir db.js initSchema). Aucune donnée
+-- existante n'est détruite ; les comptes de Riad sont préservés.
+-- =====================================================================
+
+-- I02 : registre des migrations numérotées appliquées. Le schéma
+-- reste rejoué (idempotent) mais chaque version livrée y laisse une
+-- trace unique ; un échec de schéma fait échouer le démarrage.
+-- (Table schema_migrations existante : key/applied_at, voir plus
+-- haut — on y ajoute simplement les clés numérotées de ce lot.)
+INSERT INTO schema_migrations (key, applied_at)
+VALUES ('0001-schema-idempotent', now()::text)
+ON CONFLICT (key) DO NOTHING;
+INSERT INTO schema_migrations (key, applied_at)
+VALUES ('0002-p1-s06-b05-b06-s07-i01-i02', now()::text)
+ON CONFLICT (key) DO NOTHING;
+
+-- S06 : compteurs de limitation de débit PERSISTANTS (survivent au
+-- redémarrage, partagés si plusieurs instances). bucket_key est un
+-- hash SHA-256 de « méthode + route normalisée + identité/IP » :
+-- aucune IP ni aucun identifiant en clair en base. TTL via
+-- expires_at, purge opportuniste bornée dans rate-limit.js.
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+  bucket_key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0,
+  window_start TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires
+  ON rate_limit_buckets (expires_at);
+
+-- B05 : compteur journalier atomique des numéros de commande
+-- (UPSERT RETURNING, fini le MAX(daily_number)+1 non atomique) +
+-- jour de commande explicite (America/Toronto) pour la contrainte
+-- unique (jour, numéro). Compteur amorcé depuis l'existant pour ne
+-- jamais réémettre un numéro déjà utilisé aujourd'hui.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_day DATE;
+-- Backfill gardé : si des doublons historiques (jour, numéro)
+-- existent et que l'index unique est déjà là, on ne casse pas le
+-- démarrage — les lignes en double restent sans order_day
+-- (nettoyage manuel), les nouvelles commandes le posent toujours.
+DO $$
+BEGIN
+  BEGIN
+    UPDATE orders
+       SET order_day = (created_at::timestamptz
+                        AT TIME ZONE 'America/Toronto')::date
+     WHERE order_day IS NULL AND created_at IS NOT NULL;
+  EXCEPTION WHEN unique_violation THEN
+    RAISE NOTICE 'backfill order_day partiel : doublons (jour, daily_number) historiques';
+  END;
+END $$;
+CREATE TABLE IF NOT EXISTS order_daily_counters (
+  day DATE PRIMARY KEY,
+  last_number INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO order_daily_counters (day, last_number)
+SELECT order_day, MAX(daily_number)
+  FROM orders
+ WHERE order_day IS NOT NULL AND daily_number IS NOT NULL
+ GROUP BY order_day
+ON CONFLICT (day) DO UPDATE
+  SET last_number = GREATEST(order_daily_counters.last_number,
+                             EXCLUDED.last_number);
+-- Index unique gardé : si des doublons historiques existent, on ne
+-- casse pas le démarrage (le compteur atomique garantit l'unicité
+-- des NOUVEAUX numéros) ; l'absence d'index est alors visible ici.
+DO $$
+BEGIN
+  BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_day_daily_number
+      ON orders (order_day, daily_number)
+      WHERE daily_number IS NOT NULL AND order_day IS NOT NULL;
+  EXCEPTION WHEN unique_violation THEN
+    RAISE NOTICE 'idx_orders_day_daily_number non créé : doublons historiques (jour, daily_number) à nettoyer manuellement';
+  END;
+END $$;
+
+-- B06 : motif de masquage visible par l'auteur de l'avis
+-- (/reviews/mine inclut les avis masqués avec leur motif).
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS moderation_reason TEXT;
+
+-- S07 : identités OAuth stables (issuer, sub) — plus de liaison
+-- automatique sur le seul courriel. Liaison explicite authentifiée
+-- via POST /api/auth/oauth/link. Les colonnes historiques
+-- google_email / apple_sub restent remplies pour compatibilité.
+CREATE TABLE IF NOT EXISTS oauth_identities (
+  id SERIAL PRIMARY KEY,
+  issuer TEXT NOT NULL,
+  sub TEXT NOT NULL,
+  customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  email TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (issuer, sub),
+  UNIQUE (customer_id, issuer)
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_identities_customer
+  ON oauth_identities (customer_id);
+-- Rattachement des comptes Apple historiques (apple_sub déjà lié
+-- par l'ancien flux) : préserve les connexions existantes.
+INSERT INTO oauth_identities (issuer, sub, customer_id, email, created_at)
+SELECT 'https://appleid.apple.com', apple_sub, id, google_email,
+       now()::text
+  FROM customers
+ WHERE apple_sub IS NOT NULL AND apple_sub <> ''
+ON CONFLICT (issuer, sub) DO NOTHING;
+
+-- I01 : outbox transactionnelle notifications/reçus. L'événement
+-- est écrit en base (dans la transaction métier quand c'est
+-- possible, sinon juste après commit avec clé unique) puis livré
+-- par un worker avec retry/backoff. event_key unique = pas de
+-- double événement métier. Payload minimal (ids/statuts, pas de
+-- contenu personnel : le worker relit la commande).
+CREATE TABLE IF NOT EXISTS notification_outbox (
+  id SERIAL PRIMARY KEY,
+  event_key TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'processing', 'sent', 'dead')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_notification_outbox_due
+  ON notification_outbox (status, next_attempt_at);
+
+-- I01 : réservation d'envoi du reçu distincte de l'envoi réussi.
+-- receipt_email_sent_at ne signifie plus que « réellement envoyé » ;
+-- un crash entre réservation et envoi laisse une réservation
+-- périmée reprenable par le worker, pas un reçu faussement envoyé.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS receipt_email_claimed_at TEXT;

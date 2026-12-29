@@ -256,22 +256,28 @@ const baseRow = {
 };
 
 test('sérialisation : forme du contrat', () => {
+  // B06 : DTO public minimal — ni order_id, ni reviewer_id,
+  // ni photo_keys ; l'auteur (audience owner) les conserve.
   const review = serializeReview(baseRow);
   assert.equal(review.review_id, 11);
-  assert.equal(review.order_id, 42);
-  assert.equal(review.reviewer_id, 5);
+  assert.equal('order_id' in review, false);
+  assert.equal('reviewer_id' in review, false);
+  assert.equal('photo_keys' in review, false);
+  const own = serializeReview(baseRow, { audience: 'owner' });
+  assert.equal(own.order_id, 42);
+  assert.equal(own.reviewer_id, 5);
+  assert.deepEqual(own.photo_keys, ['123-abc.jpg']);
   assert.equal(review.reviewer_name, 'Riad C.');
   assert.equal(review.target_label, 'Marché Test');
   assert.deepEqual(review.tags, ['produits_frais', 'bon_service']);
   assert.deepEqual(review.tag_labels, ['Produits frais', 'Bon service']);
   assert.deepEqual(review.photos, ['/api/images/123-abc.jpg']);
-  assert.deepEqual(review.photo_keys, ['123-abc.jpg']);
   assert.equal(review.verified_purchase, true);
   assert.equal(review.editable_until, '2026-12-30T10:00:00.000Z');
   // Anonymisé (livreur) : ni nom ni id.
   const anon = serializeReview(baseRow, { anonymize: true });
   assert.equal(anon.reviewer_name, null);
-  assert.equal(anon.reviewer_id, null);
+  assert.equal('reviewer_id' in anon, false);
   // Admin : nom complet.
   assert.equal(
     serializeReview(baseRow, { fullName: true }).reviewer_name,

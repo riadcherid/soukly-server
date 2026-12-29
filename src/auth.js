@@ -5,11 +5,10 @@
 // Miroir des actions `registercustomer`, `logincustomer`, `getme` de
 // l'appli web. Jeton de session JWT (Bearer), mot de passe haché bcrypt.
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { get, run } from './db.js';
 import { rateLimit } from './rate-limit.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, hashPassword, verifyPassword, newPasswordError } from './security.js';
 import { isValidEmail, normalizeEmail, receiptEmailForCustomer } from './email.js';
 import {
   normalizeCanadianPostalCode,
@@ -245,7 +244,8 @@ function registrationFieldError({ username, phone, email, password }) {
   if (!isValidUsername(username)) return 'username_invalid';
   if (phone.length < 10) return 'phone_invalid';
   if (!isValidEmail(email)) return 'email_invalid';
-  if (password.length < PASSWORD_MIN_LENGTH) return 'password_too_short';
+  const pwError = newPasswordError(password, PASSWORD_MIN_LENGTH);
+  if (pwError) return pwError;
   return null;
 }
 
@@ -359,7 +359,7 @@ authRouter.post('/auth/register/verify', rateLimit({ max: 30 }), async (req, res
       .status(codeErrorStatus(verified.error))
       .json({ ok: false, error: verified.error });
   }
-  const password_hash = bcrypt.hashSync(fields.password, 10);
+  const password_hash = await hashPassword(fields.password);
   const created_at = new Date().toISOString();
   let result;
   try {
@@ -397,21 +397,21 @@ authRouter.post('/auth/login', rateLimit({ max: 30 }), async (req, res) => {
   const identifier = String(req.body?.identifier ?? req.body?.phone ?? '').trim();
   const password = String(req.body?.password || '');
   // Blocage après 10 mots de passe faux en 15 min (même identifiant).
-  if (isLoginBlocked(identifier)) {
+  if (await isLoginBlocked(identifier)) {
     return res.status(429).json({ ok: false, error: 'too_many_attempts' });
   }
   const customer = await findCustomerByIdentifier(identifier);
   // Même erreur générique dans tous les cas : on ne révèle jamais si
   // c'est l'identifiant ou le mot de passe qui est faux.
   if (!customer || !customer.password_hash) {
-    recordLoginFailure(identifier);
+    await recordLoginFailure(identifier);
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
   }
-  if (!bcrypt.compareSync(password, customer.password_hash)) {
-    recordLoginFailure(identifier);
+  if (!(await verifyPassword(password, customer.password_hash))) {
+    await recordLoginFailure(identifier);
     return res.status(401).json({ ok: false, error: 'invalid_credentials' });
   }
-  resetLoginFailures(identifier);
+  await resetLoginFailures(identifier);
   if (customer.account_status === 'suspended' || customer.account_status === 'deleted') {
     return res.status(403).json({ ok: false, error: 'account_suspended' });
   }
@@ -644,7 +644,7 @@ authRouter.patch('/auth/me', requireAuth, async (req, res) => {
 // champ `photo`, JPEG/PNG/WebP, 5 Mo max — mêmes règles que les photos
 // produits). Authentifié par le JWT client, PAS par le jeton admin.
 // Réponse : { ok: true, photo_url, customer }.
-authRouter.post('/auth/me/photo', requireAuth, (req, res) => {
+authRouter.post('/auth/me/photo', requireAuth, rateLimit({ max: 30 }), (req, res) => {
   photoUpload.single('photo')(req, res, async (err) => {
     if (err) {
       const { status, body } = photoUploadError(err);
@@ -746,14 +746,15 @@ authRouter.put(
 authRouter.post('/auth/change-password', requireAuth, async (req, res) => {
   const currentPassword = String(req.body?.current_password || '');
   const newPassword = String(req.body?.new_password || '');
-  if (newPassword.length < PASSWORD_MIN_LENGTH) {
-    return res.status(400).json({ ok: false, error: 'password_too_short' });
+  const pwError = newPasswordError(newPassword, PASSWORD_MIN_LENGTH);
+  if (pwError) {
+    return res.status(400).json({ ok: false, error: pwError });
   }
   if (!req.customer.password_hash ||
-      !bcrypt.compareSync(currentPassword, req.customer.password_hash)) {
+      !(await verifyPassword(currentPassword, req.customer.password_hash))) {
     return res.status(400).json({ ok: false, error: 'current_password_invalid' });
   }
-  const password_hash = bcrypt.hashSync(newPassword, 10);
+  const password_hash = await hashPassword(newPassword);
   // S02 : mot de passe canonique unique, sessions révoquées.
   const updated = await setCanonicalPassword(
     'client', req.customer.id, password_hash,

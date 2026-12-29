@@ -24,10 +24,9 @@ import { Router } from 'express';
 import { all, get, run } from './db.js';
 import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { requireCourier, requireCourierBusiness } from './courier.js';
-import {
-  notifyOrderMessage,
-  requireAnyAuth,
-} from './notifications.js';
+import { requireAnyAuth } from './notifications.js';
+import { queueOrderMessage } from './outbox.js';
+import { rateLimit } from './rate-limit.js';
 
 const MESSAGE_MAX_LENGTH = 1000;
 
@@ -68,7 +67,7 @@ export const messagesRouter = Router();
 
 // POST /api/orders/:id/messages — le client écrit au livreur de SA
 // commande (en cours : ni terminée ni annulée).
-messagesRouter.post('/orders/:id/messages', requireAuth, requireVerifiedCustomer, async (req, res) => {
+messagesRouter.post('/orders/:id/messages', requireAuth, requireVerifiedCustomer, rateLimit({ max: 120 }), async (req, res) => {
   const id = Number(req.params.id);
   const order = await get('SELECT * FROM orders WHERE id = $1', id);
   if (!order || order.customer_id !== req.customer.id) {
@@ -83,9 +82,7 @@ messagesRouter.post('/orders/:id/messages', requireAuth, requireVerifiedCustomer
   }
   const message = await insertMessage(id, 'client', req.customer.id, checked.body);
   // Notification au livreur assigné (s'il y en a un) — jamais bloquante.
-  notifyOrderMessage(order, 'client', checked.body).catch((err) =>
-    console.error('[fcm] notifyOrderMessage :', err.message),
-  );
+  await queueOrderMessage(order, 'client', message.id);
   return res.status(201).json({ ok: true, message: publicMessage(message) });
 });
 
@@ -95,6 +92,7 @@ messagesRouter.post(
   '/courier/deliveries/:id/messages',
   requireCourier,
   requireCourierBusiness,
+  rateLimit({ max: 120 }),
   async (req, res) => {
     const id = Number(req.params.id);
     const order = await get('SELECT * FROM orders WHERE id = $1', id);
@@ -110,9 +108,7 @@ messagesRouter.post(
     }
     const message = await insertMessage(id, 'courier', req.courier.id, checked.body);
     // Notification au client — jamais bloquante.
-    notifyOrderMessage(order, 'courier', checked.body).catch((err) =>
-      console.error('[fcm] notifyOrderMessage :', err.message),
-    );
+    await queueOrderMessage(order, 'courier', message.id);
     return res.status(201).json({ ok: true, message: publicMessage(message) });
   },
 );
@@ -137,8 +133,8 @@ messagesRouter.get('/orders/:id/messages', requireAnyAuth, async (req, res) => {
   if (party.type === 'merchant') {
     return res.status(404).json({ ok: false, error: 'order_not_found' });
   }
-  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
-  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
+  const limit = Math.min(500, Math.max(1, Math.floor(Number(req.query.limit)) || 200));
+  const offset = Math.min(100000, Math.max(0, Math.floor(Number(req.query.offset)) || 0));
   const rows = await all(
     'SELECT * FROM order_messages WHERE order_id = $1 ORDER BY id LIMIT $2 OFFSET $3',
     id,

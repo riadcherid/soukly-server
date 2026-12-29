@@ -1,0 +1,55 @@
+# CI Soukly serveur (I02, audit ChatGPT 2026-12-28).
+# Bloquante : syntaxe, suite complète sur PostgreSQL jetable.
+# npm audit : consigné, non bloquant au départ (à durcir quand le
+# premier rapport CI sera connu — aucune CVE affirmée sans scan).
+name: CI serveur
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: soukly_test
+          POSTGRES_PASSWORD: soukly-test-ci-only
+          POSTGRES_DB: soukly_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U soukly_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      RATE_LIMIT_DISABLED: '1'
+      OUTBOX_DISABLED: '1'
+      SOUKLY_TEST_DATABASE_URL: postgres://soukly_test:soukly-test-ci-only@localhost:5432/soukly_test
+      JWT_SECRET: ci-test-secret-only-not-production-0123456789
+      ADMIN_TOKEN: ci-test-admin-token-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Syntaxe de toutes les sources
+        run: |
+          for f in src/*.js; do node --check "$f"; done
+      - name: Suite complète (PostgreSQL jetable, séquentielle)
+        run: node --test --test-concurrency=1 test/*.test.mjs
+      - name: Scan dépendances (consigné)
+        run: npm audit --audit-level=high
+        continue-on-error: true
+      - name: Scan secrets grossier (aucun vrai secret commité)
+        run: |
+          ! grep -RInE "(JWT_SECRET|ADMIN_TOKEN|MERCHANT_BANK_ENCRYPTION_KEY|VERIFICATION_CODE_HMAC_KEY)=[A-Za-z0-9+/=_-]{16,}" \
+            --exclude-dir=node_modules --exclude=ci.yml . || \
+            (echo "Secret possible détecté dans le dépôt" && exit 1)

@@ -17,10 +17,9 @@ import { requireCourier, requireCourierBusiness } from './courier.js';
 import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { loadOrderWithItems, publicCourierRequestOrder } from './orders.js';
 import {
-  notifyCourier,
-  notifyCourierRequestAccepted,
-  notifyCustomer,
-} from './notifications.js';
+  queueCourierRequestAccepted,
+  queuePush,
+} from './outbox.js';
 import {
   courierPayBreakdown,
   recordCourierAssignment,
@@ -203,11 +202,11 @@ async function applyPlanEtas(db, plan, { notifyDelay = true } = {}) {
       etaMs - beforeMs >= DELAY_NOTIFY_THRESHOLD_MINUTES * 60000 &&
       ACTIVE_STATUSES.includes(before.status)
     ) {
-      notifyCustomer(before.customer_id, {
+      await queuePush('client', before.customer_id, {
         title: 'Livraison légèrement retardée',
         body: 'Votre heure estimée de livraison a été mise à jour dans le suivi.',
         data: { type: 'delivery_delay', order_id: String(orderId) },
-      }).catch((err) => console.error('[fcm] delay :', err.message));
+      }, `delivery_delay:${orderId}:${etaIso}`);
     }
   }
 }
@@ -320,11 +319,11 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
       'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
       evaluation.candidate_eta_at, row.id,
     );
-    notifyCourier(courier.id, {
+    await queuePush('courier', courier.id, {
       title: 'Commande supplémentaire proposée',
       body: 'Une commande sur votre trajet vous est proposée dans l’espace livreur.',
       data: { type: 'batching_offer', offer_id: String(offer.id), order_id: String(row.id) },
-    }).catch((err) => console.error('[fcm] batching offer :', err.message));
+    }, `batching_offer:${offer.id}`);
   }
   return { enabled: true, mode, offers_created: offersCreated, waiting, pending: pending.length };
 }
@@ -665,9 +664,8 @@ batchingRouter.post(
     }
     await applyPlanEtas({ get, run }, outcome.plan);
     const full = await loadOrderWithItems(outcome.orderId);
-    notifyCourierRequestAccepted(
-      full, req.courier.name || req.courier.username,
-    ).catch((err) => console.error('[fcm] batching accepted :', err.message));
+    await queueCourierRequestAccepted(
+      full, req.courier.name || req.courier.username);
     return res.json({ ok: true, order: full, mode: outcome.mode, steps: outcome.plan.steps });
   },
 );
@@ -967,11 +965,11 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
   const full = await loadOrderWithItems(orderId, {
     includeHandoverCode: true, includeCommission: true,
   });
-  notifyCourier(courierId, {
+  await queuePush('courier', courierId, {
     title: 'Nouvelle livraison assignée',
     body: 'Une commande vous a été assignée par Soukly.',
     data: { type: 'batching_manual_assign', order_id: String(orderId) },
-  }).catch((err) => console.error('[fcm] batching manual :', err.message));
+  }, `batching_manual_assign:${orderId}:${courierId}:${Date.now()}`);
   return res.json({
     ok: true, order: full, mode: outcome.mode,
     forced: outcome.forced, reasons: outcome.reasons,

@@ -14,6 +14,7 @@ import multer from 'multer';
 import { requireAdmin } from './admin.js';
 import { get, run } from './db.js';
 import { JWT_SECRET, safeEqual } from './security.js';
+import { rateLimit } from './rate-limit.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // B04 : dossier configurable (MEDIA_STORAGE_DIR) pour pointer
@@ -265,7 +266,7 @@ export const uploadRouter = Router();
 // Champ multipart : `photo` (JPEG/PNG/WebP, max 5 Mo).
 // Réponse : { ok: true, image_key, mime_type, size }.
 // L'image_key est ensuite à passer à POST /api/admin/products.
-uploadRouter.post('/upload-photo', requireAdmin, (req, res) => {
+uploadRouter.post('/upload-photo', requireAdmin, rateLimit({ max: 120 }), (req, res) => {
   photoUpload.single('photo')(req, res, (err) => {
     if (err) {
       const { status, body } = photoUploadError(err);

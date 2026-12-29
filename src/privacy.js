@@ -17,7 +17,7 @@ export const PRIVACY_HTML = `<!DOCTYPE html>
 </head>
 <body>
 <h1>Politique de confidentialité — Soukly</h1>
-<p class="date">Dernière mise à jour : 15 novembre 2026</p>
+<p class="date">Dernière mise à jour : 28 décembre 2026</p>
 
 <p>Soukly (« Votre marché partout ») est une épicerie en ligne. Cette politique explique quelles données nous recueillons et comment nous les utilisons.</p>
 
@@ -35,8 +35,8 @@ export const PRIVACY_HTML = `<!DOCTYPE html>
 <h2>3. Partage des données</h2>
 <p>Vos nom, adresse et numéro de téléphone sont visibles uniquement par l'équipe qui prépare et livre votre commande. Aucune donnée n'est partagée avec des tiers à des fins publicitaires.</p>
 
-<h2>4. Conservation et suppression</h2>
-<p>Vos données sont conservées tant que votre compte existe. Vous pouvez demander la suppression de votre compte et de vos données à tout moment en écrivant à l'adresse ci-dessous.</p>
+<h2>4. Conservation, export et suppression</h2>
+<p>Vos données sont conservées tant que votre compte existe. Vous pouvez exporter vos données personnelles (profil, commandes, avis, demandes d'assistance) depuis l'application ou en écrivant à l'adresse ci-dessous. La suppression du compte anonymise votre identité et efface vos adresses, téléphone, messages et photos d'avis ; les montants et l'historique comptable des commandes sont conservés sans vos informations personnelles, comme l'exigent les obligations comptables et fiscales. La suppression est refusée pendant qu'une commande est en cours.</p>
 
 <h2>5. Sécurité</h2>
 <p>Les mots de passe sont chiffrés et les accès à l'administration sont protégés. Les communications avec nos serveurs sont chiffrées (HTTPS).</p>

@@ -24,9 +24,28 @@ pool.on('error', (err) => {
   console.error('[db] erreur inattendue du pool Postgres :', err.message);
 });
 
+/// Migrations (I02) : schéma idempotent rejoué sous advisory lock
+/// PostgreSQL — deux instances qui démarrent ensemble se
+/// sérialisent au lieu de se marcher dessus. Les versions
+/// appliquées sont tracées dans schema_migrations (schema.sql).
+/// Un échec de migration fait échouer le démarrage (jamais masqué).
 export async function initSchema() {
   const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
-  await pool.query(schema);
+  const client = await pool.connect();
+  try {
+    await client.query(
+      "SELECT pg_advisory_lock(hashtext('soukly-schema-migrations'))",
+    );
+    try {
+      await client.query(schema);
+    } finally {
+      await client.query(
+        "SELECT pg_advisory_unlock(hashtext('soukly-schema-migrations'))",
+      );
+    }
+  } finally {
+    client.release();
+  }
 }
 
 export async function all(sql, ...params) {

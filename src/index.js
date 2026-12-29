@@ -29,6 +29,17 @@ import { identityRouter, migrateIdentities } from './identity.js';
 import { adminBatchingRouter, batchingRouter } from './batching.js';
 import { adminSupportRouter, supportRouter } from './support.js';
 import { adminFinanceRouter, financeRouter } from './finance-routes.js';
+import crypto from 'node:crypto';
+import { normalizeRoutePath } from './rate-limit.js';
+import { productionSecretIssues, redactForLog } from './security.js';
+import { startOutboxWorker } from './outbox.js';
+
+// S07 : secrets de production — fatal = refus de démarrer (déjà
+// appliqué pour JWT_SECRET dans security.js), avertissements
+// journalisés sans valeur (rotation = décision Riad).
+for (const warning of productionSecretIssues().warnings) {
+  console.warn('[secrets]', warning);
+}
 
 await initSchema();
 
@@ -72,14 +83,51 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '2mb' }));
 
-// CORS (v0.7.16) : le futur site web public (page statique hébergée
-// ailleurs) appelle l'API directement depuis le navigateur. Le catalogue
-// est déjà public et les commandes exigent un JWT — « * » ne change rien
-// à l'authentification.
+// Logs structurés (I02) : request_id, route NORMALISÉE, statut,
+// durée — jamais de query, de corps, d'IP ni d'en-tête. Le
+// request_id entrant n'est repris que s'il est sain.
+app.use((req, res, next) => {
+  const incoming = String(req.headers['x-request-id'] || '');
+  req.requestId = /^[A-Za-z0-9_-]{8,64}$/.test(incoming)
+    ? incoming
+    : crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.requestId);
+  const started = Date.now();
+  res.on('finish', () => {
+    console.log(JSON.stringify({
+      ts: new Date().toISOString(),
+      request_id: req.requestId,
+      method: req.method,
+      route: normalizeRoutePath(req.path),
+      status: res.statusCode,
+      duration_ms: Date.now() - started,
+    }));
+  });
+  next();
+});
+
+// CORS restreint (S07) : seules les origines listées dans
+// CORS_ALLOWED_ORIGINS (virgules) reçoivent un en-tête CORS.
+// L'application mobile native n'envoie pas d'Origin et n'est pas
+// concernée ; aucun site web n'est branché aujourd'hui, donc la
+// liste est vide par défaut (décision Riad au lancement du site).
+// Idempotency-Key autorisé (B05) pour le futur client web.
+const corsAllowedOrigins = String(process.env.CORS_ALLOWED_ORIGINS || '')
+  .split(',').map((v) => v.trim()).filter(Boolean);
 app.use('/api', (req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  const origin = String(req.headers.origin || '');
+  if (origin && corsAllowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Idempotency-Key, X-Request-Id',
+    );
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    );
+  }
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
@@ -163,12 +211,24 @@ app.use((err, req, res, next) => {
   if (err?.type === 'entity.too.large') {
     return res.status(413).json({ ok: false, error: 'body_too_large' });
   }
-  console.error(err);
+  // Entrées invalides (S06) : id non numérique, quantité décimale
+  // rejetée par PostgreSQL, etc. = 400, jamais 500.
+  if (['22P02', '22003', '22007', '22008'].includes(err?.code)) {
+    return res.status(400).json({ ok: false, error: 'invalid_input' });
+  }
+  console.error(JSON.stringify({
+    ts: new Date().toISOString(),
+    request_id: req.requestId || null,
+    route: normalizeRoutePath(req.path),
+    error: redactForLog(err?.message || 'internal_error'),
+  }));
   return res.status(500).json({ ok: false, error: 'internal_error' });
 });
 
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, () => {
+  // I01 : worker outbox notifications/reçus (retry/backoff).
+  startOutboxWorker();
   console.log(`Soukly API en écoute sur http://localhost:${PORT}`);
   // État FCM visible dès le démarrage dans les journaux Render :
   // sans FIREBASE_SERVICE_ACCOUNT_JSON, aucune notification ne part.

@@ -5,7 +5,10 @@
 // Règles :
 // - code à 6 chiffres (crypto.randomInt), valable 10 minutes, usage
 //   unique, 5 essais max puis invalidé ;
-// - seul le hash SHA-256 du code est stocké, jamais le code en clair,
+// - seul le HMAC-SHA256 du code est stocké (S06 : clé dédiée
+//   VERIFICATION_CODE_HMAC_KEY, repli dérivé HKDF de JWT_SECRET ;
+//   les codes émis avant en SHA-256 simple restent vérifiables
+//   jusqu'à leur expiration, 10 min), jamais le code en clair,
 //   jamais dans les journaux ni dans les réponses de l'API ;
 // - un nouveau code invalide les anciens non utilisés (même e-mail +
 //   même but) ;
@@ -23,52 +26,91 @@ import {
   getEmailSettings,
   sendMail,
 } from './email.js';
+import { JWT_SECRET, secretStrength } from './security.js';
+import { createPersistentRateLimiter } from './rate-limit.js';
 
 export const CODE_TTL_MS = 10 * 60 * 1000;
 export const CODE_MAX_ATTEMPTS = 5;
 export const RESEND_MIN_MS = 60 * 1000;
 export const MAX_CODES_PER_HOUR = 5;
 
-// Blocage des mots de passe : après 10 échecs pour le même identifiant
-// en 15 minutes, la connexion est refusée (429 `too_many_attempts`).
-// Stockage en mémoire (le serveur est le seul à décider).
+// Blocage des mots de passe (S06 : PERSISTANT en PostgreSQL, un
+// redémarrage ne remet plus le compteur à zéro) : après 10 échecs
+// pour le même identifiant en 15 minutes, la connexion est refusée
+// (429 `too_many_attempts`). La clé stockée est hachée (aucun
+// courriel en clair dans rate_limit_buckets). Fonctions
+// asynchrones ; repli mémoire si la base est injoignable.
 export const MAX_LOGIN_ATTEMPTS = 10;
 export const LOGIN_ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 
-const loginFailures = new Map();
+const loginFailureLimiter = createPersistentRateLimiter({
+  windowMs: LOGIN_ATTEMPT_WINDOW_MS,
+  max: MAX_LOGIN_ATTEMPTS,
+  name: 'login-failures',
+});
 
 function loginFailureKey(identifier) {
   return String(identifier || '').trim().toLowerCase();
 }
 
-export function isLoginBlocked(identifier) {
-  const entry = loginFailures.get(loginFailureKey(identifier));
-  if (!entry) return false;
-  if (Date.now() - entry.firstAtMs >= LOGIN_ATTEMPT_WINDOW_MS) {
-    loginFailures.delete(loginFailureKey(identifier));
-    return false;
-  }
-  return entry.count >= MAX_LOGIN_ATTEMPTS;
+// Le limiteur persistant compte à chaque check() : pour le
+// blocage, on compte l'échec dans recordLoginFailure et on lit
+// l'état sans compter via un compteur séparé en base.
+export async function isLoginBlocked(identifier) {
+  const count = await loginFailureLimiter.peek(
+    loginFailureKey(identifier));
+  return count >= MAX_LOGIN_ATTEMPTS;
 }
 
-export function recordLoginFailure(identifier) {
-  const key = loginFailureKey(identifier);
-  const now = Date.now();
-  const entry = loginFailures.get(key);
-  if (!entry || now - entry.firstAtMs >= LOGIN_ATTEMPT_WINDOW_MS) {
-    loginFailures.set(key, { count: 1, firstAtMs: now });
-  } else {
-    entry.count += 1;
-  }
+export async function recordLoginFailure(identifier) {
+  await loginFailureLimiter.check(loginFailureKey(identifier));
 }
 
-export function resetLoginFailures(identifier) {
-  loginFailures.delete(loginFailureKey(identifier));
+export async function resetLoginFailures(identifier) {
+  await loginFailureLimiter.reset(loginFailureKey(identifier));
 }
 
-/// Hash SHA-256 du code (hex). Seul ce hash est stocké en base.
+/// Hash SHA-256 simple (ANCIEN format, avant S06). Conservé pour
+/// vérifier les codes déjà émis ; ne plus l'utiliser pour émettre.
 export function hashCode(code) {
   return crypto.createHash('sha256').update(String(code)).digest('hex');
+}
+
+/// Clé HMAC des codes de vérification : clé dédiée
+/// VERIFICATION_CODE_HMAC_KEY si définie et assez robuste, sinon
+/// dérivation HKDF de JWT_SECRET (domaine séparé — jamais la clé
+/// JWT telle quelle). Hors base dans les deux cas : une fuite de la
+/// base seule ne permet plus de retrouver un code à 6 chiffres par
+/// dictionnaire hors ligne.
+export function verificationHmacKey(env = process.env) {
+  const dedicated = String(env.VERIFICATION_CODE_HMAC_KEY || '');
+  if (dedicated && secretStrength(dedicated) !== 'invalid') {
+    return dedicated;
+  }
+  return Buffer.from(crypto.hkdfSync(
+    'sha256', JWT_SECRET, 'soukly-verification-code-v1',
+    'verification-code-hmac', 32,
+  ));
+}
+
+/// HMAC d'un code (ou d'une destination) à stocker : « hmac:v1:… ».
+export function hashVerificationCode(code, env = process.env) {
+  const mac = crypto.createHmac('sha256', verificationHmacKey(env))
+    .update(String(code)).digest('hex');
+  return `hmac:v1:${mac}`;
+}
+
+/// Vérifie un code contre la valeur stockée, ancien format SHA-256
+/// compris (codes en cours au déploiement, TTL 10 min).
+export function matchesVerificationCode(code, stored) {
+  const value = String(stored || '');
+  if (value.startsWith('hmac:v1:')) {
+    return timingSafeEqualHex(
+      hashVerificationCode(code).slice('hmac:v1:'.length),
+      value.slice('hmac:v1:'.length),
+    );
+  }
+  return timingSafeEqualHex(hashCode(code), value);
 }
 
 /// Version de session (auth v22) : chaque JWT porte `sv`, comparé à
@@ -108,7 +150,7 @@ export async function requestVerificationCode(email, purpose) {
   const nowMs = now.getTime();
   const nowIso = now.toISOString();
   const code = String(crypto.randomInt(100000, 1000000));
-  const codeHash = hashCode(code);
+  const codeHash = hashVerificationCode(code);
   const expiresAt = new Date(nowMs + CODE_TTL_MS).toISOString();
 
   // Audit : contrôle des limites + invalidation + insertion dans
@@ -147,6 +189,12 @@ export async function requestVerificationCode(email, purpose) {
     if (counted && counted.n >= MAX_CODES_PER_HOUR) {
       return { ok: false, error: 'code_rate_limited' };
     }
+    // Rétention bornée (S06) : destinations purgées après 7 jours.
+    await db.run(
+      `DELETE FROM email_verification_codes
+        WHERE created_at < $1`,
+      new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString(),
+    );
     await db.run(
       `UPDATE email_verification_codes SET used_at = $1
        WHERE email = $2 AND purpose = $3 AND used_at IS NULL`,
@@ -255,7 +303,7 @@ export async function verifyCode(email, purpose, code) {
   const attempts = claimed.rows[0].attempts;
 
   const candidate = String(code || '').trim();
-  if (!/^\d{6}$/.test(candidate) || !timingSafeEqualHex(hashCode(candidate), row.code_hash)) {
+  if (!/^\d{6}$/.test(candidate) || !matchesVerificationCode(candidate, row.code_hash)) {
     if (attempts >= CODE_MAX_ATTEMPTS) {
       await run(
         'UPDATE email_verification_codes SET used_at = $1 WHERE id = $2 AND used_at IS NULL',

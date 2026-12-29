@@ -7,13 +7,12 @@
 // Les secrets (clé IA, secret Google) sont stockés dans la table
 // `settings` et ne sont JAMAIS renvoyés en clair (masqués).
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual } from './security.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual, hashPassword, verifyPassword, newPasswordError } from './security.js';
 import { fetchJson } from './http.js';
-import { createRateLimiter } from './rate-limit.js';
+import { createPersistentRateLimiter } from './rate-limit.js';
 import { photoUrl } from './photos.js';
 import {
   emailSettingsFromStore,
@@ -291,7 +290,9 @@ async function getDangerPasswordHash() {
 // S05 fail closed : sans mot de passe de Zone dangereuse défini,
 // AUCUNE suppression de compte n'est possible (l'admin le définit
 // d'abord dans l'app). Limite d'essais vérifiée AVANT bcrypt.
-const dangerAttempts = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+const dangerAttempts = createPersistentRateLimiter({
+  windowMs: 15 * 60 * 1000, max: 10, name: 'danger-password',
+});
 
 export async function verifyDangerPassword(password, hashOverride) {
   const hash = hashOverride !== undefined
@@ -300,12 +301,12 @@ export async function verifyDangerPassword(password, hashOverride) {
   if (!hash) return { ok: false, error: 'danger_password_not_set' };
   const given = String(password || '');
   if (!given) return { ok: false, error: 'danger_password_required' };
-  const attempt = dangerAttempts.check('danger-password');
+  const attempt = await dangerAttempts.check('danger-password');
   if (!attempt.allowed) return { ok: false, error: 'too_many_attempts' };
-  if (!bcrypt.compareSync(given, hash)) {
+  if (!(await verifyPassword(given, hash))) {
     return { ok: false, error: 'danger_password_invalid' };
   }
-  dangerAttempts.reset('danger-password');
+  await dangerAttempts.reset('danger-password');
   return { ok: true };
 }
 
@@ -328,15 +329,16 @@ adminRouter.post('/danger-password', async (req, res) => {
   const existing = await getDangerPasswordHash();
   if (existing) {
     const current = String(body.current_password || '');
-    if (!bcrypt.compareSync(current, existing)) {
+    if (!(await verifyPassword(current, existing))) {
       return res.status(403).json({ ok: false, error: 'danger_password_invalid' });
     }
   }
   const next = String(body.new_password || '');
-  if (next.length < DANGER_PASSWORD_MIN_LENGTH) {
-    return res.status(400).json({ ok: false, error: 'password_too_short' });
+  const pwError = newPasswordError(next, DANGER_PASSWORD_MIN_LENGTH);
+  if (pwError) {
+    return res.status(400).json({ ok: false, error: pwError });
   }
-  await setSetting('danger_password', { hash: bcrypt.hashSync(next, 10) });
+  await setSetting('danger_password', { hash: await hashPassword(next) });
   await logAdminEvent(req, existing
     ? 'admin_danger_password_changed'
     : 'admin_danger_password_set');
@@ -535,8 +537,9 @@ adminRouter.post('/couriers', async (req, res) => {
   if (!COURIER_USERNAME_REGEX.test(username)) {
     return res.status(400).json({ ok: false, error: 'username_invalid' });
   }
-  if (password.length < COURIER_PASSWORD_MIN_LENGTH) {
-    return res.status(400).json({ ok: false, error: 'password_too_short' });
+  const pwError = newPasswordError(password, COURIER_PASSWORD_MIN_LENGTH);
+  if (pwError) {
+    return res.status(400).json({ ok: false, error: pwError });
   }
   if (email === undefined) {
     return res.status(400).json({ ok: false, error: 'email_invalid' });
@@ -559,7 +562,7 @@ adminRouter.post('/couriers', async (req, res) => {
   const result = await run(
     `INSERT INTO couriers (username, name, email, password_hash, created_at, status, email_verified_at, phone_verified_at)
      VALUES ($1, $2, $3, $4, $5, 'approuve', $5, $5) RETURNING *`,
-    username, name, email, bcrypt.hashSync(password, 10), now,
+    username, name, email, await hashPassword(password), now,
   );
   return res.status(201).json({ ok: true, courier: publicCourierRow(result.rows[0]) });
 });
@@ -585,8 +588,11 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'email_invalid' });
   }
   const password = hasPassword ? String(req.body.password || '') : null;
-  if (hasPassword && password.length < COURIER_PASSWORD_MIN_LENGTH) {
-    return res.status(400).json({ ok: false, error: 'password_too_short' });
+  if (hasPassword) {
+    const pwError = newPasswordError(password, COURIER_PASSWORD_MIN_LENGTH);
+    if (pwError) {
+      return res.status(400).json({ ok: false, error: pwError });
+    }
   }
   if (email && email !== courier.email) {
     const emailTaken = await get(
@@ -620,7 +626,7 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
     hasEmail && Boolean(email),
     now,
     hasPassword,
-    hasPassword ? bcrypt.hashSync(password, 10) : null,
+    hasPassword ? await hashPassword(password) : null,
     id,
   );
   return res.json({ ok: true, courier: publicCourierRow(result.rows[0]) });

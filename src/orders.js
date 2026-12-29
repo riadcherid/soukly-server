@@ -18,11 +18,13 @@ import { computeOrderTaxes } from './taxes.js';
 import { sendOrderReceipt } from './email.js';
 import { privatePhotoUrl } from './photos.js';
 import {
-  notifyCourierAssigned,
-  notifyCourierRequest,
-  notifyNewOrder,
-  notifyOrderStatusChange,
-} from './notifications.js';
+  queueCourierAssigned,
+  queueCourierRequest,
+  queueNewOrder,
+  queueOrderStatus,
+  queueReceiptEmail,
+  kickOutboxWorker,
+} from './outbox.js';
 import {
   isMerchantProfileComplete,
   requireMerchant,
@@ -76,33 +78,126 @@ export function normalizeIdempotencyKey(value) {
   return key;
 }
 
+/// JSON canonique (B05) : clés triées récursivement, pour que le
+/// même corps logique donne toujours la même empreinte quel que
+/// soit l'ordre des champs envoyé par le client.
+export function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+function canonicalText(value) {
+  const text = String(value ?? '').trim();
+  return text === '' ? null : text;
+}
+
+function canonicalNumber(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : String(value);
+}
+
 /// Empreinte canonique du corps pertinent, pour détecter la même
-/// clé réutilisée avec une autre commande.
+/// clé réutilisée avec une autre commande. Articles triés par
+/// produit (l'ordre du panier ne change pas la commande), textes
+/// trimés, nombres normalisés (« 2 » == 2).
 export function orderPayloadHash(body) {
   const relevant = {
-    mode: body?.mode ?? null,
-    payment_method: body?.payment_method ?? null,
-    postal_code: body?.postal_code ?? null,
-    address: body?.address ?? null,
-    city: body?.city ?? null,
-    country: body?.country ?? null,
-    phone: body?.phone ?? null,
-    note: body?.note ?? null,
-    tip_cents: body?.tip_cents ?? null,
-    latitude: body?.latitude ?? null,
-    longitude: body?.longitude ?? null,
+    mode: canonicalText(body?.mode),
+    payment_method: canonicalText(body?.payment_method) || 'cash',
+    postal_code: canonicalText(body?.postal_code)?.toUpperCase() ?? null,
+    address: canonicalText(body?.address),
+    city: canonicalText(body?.city),
+    country: canonicalText(body?.country),
+    phone: canonicalText(body?.phone)?.replace(/\D/g, '') ?? null,
+    note: canonicalText(body?.note),
+    tip_cents: canonicalNumber(body?.tip_cents ?? 0),
+    latitude: canonicalNumber(body?.latitude),
+    longitude: canonicalNumber(body?.longitude),
+    merchant_id: canonicalNumber(body?.merchant_id),
     items: Array.isArray(body?.items)
-      ? body.items.map((it) => ({
-          product_id: it?.product_id ?? null,
-          quantity: it?.quantity ?? null,
-          weight_grams: it?.weight_grams ?? null,
-        }))
+      ? body.items
+          .map((it) => ({
+            product_id: canonicalNumber(it?.product_id),
+            quantity: canonicalNumber(it?.quantity),
+            weight_grams: canonicalNumber(it?.weight_grams),
+          }))
+          .sort((a, b) =>
+            (a.product_id ?? 0) - (b.product_id ?? 0) ||
+            (a.weight_grams ?? 0) - (b.weight_grams ?? 0))
       : null,
   };
   return crypto
     .createHash('sha256')
-    .update(JSON.stringify(relevant))
+    .update(canonicalJson(relevant))
     .digest('hex');
+}
+
+/// B05 : la clé d'idempotence devient OBLIGATOIRE quand
+/// REQUIRE_IDEMPOTENCY_KEYS=true (à activer quand l'app v37 envoie
+/// une clé UUID par intention checkout, réutilisée aux reprises).
+/// Par défaut compatibilité avec l'app actuelle : clé facultative
+/// mais fortement recommandée (en-tête Idempotency-Key ou corps).
+export function idempotencyKeyRequired(env = process.env) {
+  return String(env.REQUIRE_IDEMPOTENCY_KEYS || '').trim() === 'true';
+}
+
+/// Jour civil America/Toronto (AAAA-MM-JJ) d'un instant.
+export function torontoDay(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Toronto',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date);
+}
+
+/// Numéro de commande du jour, ATOMIQUE (B05) : compteur
+/// PostgreSQL par jour, UPSERT RETURNING dans la transaction de
+/// création — deux créations concurrentes ne peuvent plus recevoir
+/// le même numéro (ancien MAX(daily_number)+1). Le compteur est
+/// amorcé depuis l'existant à la migration (schema.sql).
+export async function nextDailyNumber(db, day = torontoDay()) {
+  const row = await db.get(
+    `INSERT INTO order_daily_counters (day, last_number)
+     VALUES ($1, 1)
+     ON CONFLICT (day) DO UPDATE
+       SET last_number = order_daily_counters.last_number + 1
+     RETURNING last_number`,
+    day,
+  );
+  return row.last_number;
+}
+
+/// Collision de code/numéro unique (course entre SELECT et INSERT)
+/// : la transaction entière est rejouée avec de nouveaux codes,
+/// bornée à 3 essais. Les autres erreurs remontent telles quelles
+/// (idempotence/quote gérées par l'appelant).
+export function isCodeCollision(err) {
+  return err?.code === '23505' && [
+    'idx_orders_delivery_code_active',
+    'idx_orders_handover_code_active',
+    'idx_orders_day_daily_number',
+  ].includes(err.constraint || '');
+}
+
+export async function withCodeCollisionRetry(fn, attempts = 3) {
+  let lastError;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isCodeCollision(err)) throw err;
+      lastError = err;
+    }
+  }
+  throw lastError;
 }
 
 /// Bornes d'entrée de création (audit) : quantités, pourboire,
@@ -332,7 +427,7 @@ const COLLECTED_MAX_G = 10000; // poids réel pesé : borne de sécurité large
 // concurrentes ; 20 essais suffisent largement (900 000 codes).
 async function generateDeliveryCode(db) {
   for (let attempt = 0; attempt < 20; attempt++) {
-    const code = String(100000 + Math.floor(Math.random() * 900000));
+    const code = String(crypto.randomInt(100000, 1000000));
     const clash = await db.get(
       `SELECT 1 FROM orders WHERE delivery_code = $1
        AND status NOT IN ('terminee', 'annulee')`,
@@ -356,7 +451,7 @@ export function isValidHandoverCode(code) {
 
 async function generateHandoverCode(db) {
   for (let attempt = 0; attempt < 20; attempt++) {
-    const code = String(1000 + Math.floor(Math.random() * 9000));
+    const code = String(crypto.randomInt(1000, 10000));
     const clash = await db.get(
       `SELECT 1 FROM orders WHERE handover_code = $1
        AND status NOT IN ('terminee', 'annulee')`,
@@ -1107,7 +1202,7 @@ export function publicQuote(snapshot) {
 // figé, consommé une seule fois par POST /api/orders.
 ordersRouter.post(
   '/pricing/quote',
-  requireAuth, requireVerifiedCustomer,
+  requireAuth, requireVerifiedCustomer, rateLimit({ max: 120 }),
   async (req, res) => {
     const body = req.body || {};
     const prepared = await prepareCheckout(body, req.customer);
@@ -1139,14 +1234,20 @@ ordersRouter.post(
 // latitude/longitude du client fournies et commerce géolocalisé
 // (sinon frais historiques par code postal). Tout total ou
 // commission envoyé par le client est ignoré.
-ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, res) => {
+ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, rateLimit({ max: 60 }), async (req, res) => {
   const body = req.body || {};
-  // Idempotence : clé facultative (en-tête ou corps).
+  // Idempotence (B05) : clé en en-tête Idempotency-Key ou corps ;
+  // obligatoire quand REQUIRE_IDEMPOTENCY_KEYS=true (app v37).
   const idempotencyKey = normalizeIdempotencyKey(
     req.headers['idempotency-key'] || body.idempotency_key,
   );
   if (idempotencyKey === undefined) {
     return res.status(400).json({ ok: false, error: 'idempotency_key_invalid' });
+  }
+  if (!idempotencyKey && idempotencyKeyRequired()) {
+    return res.status(400).json({
+      ok: false, error: 'idempotency_key_required',
+    });
   }
   const payloadHash = idempotencyKey ? orderPayloadHash(body) : null;
   if (idempotencyKey) {
@@ -1216,19 +1317,14 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
 
   let order;
   try {
-    order = await transaction(async (db) => {
+    order = await withCodeCollisionRetry(() => transaction(async (db) => {
     const deliveryCode = await generateDeliveryCode(db);
     // Code de remise à 4 chiffres (v0.7.14) : unique entre les
     // commandes en cours, comme le code à 6 chiffres.
     const handoverCode = await generateHandoverCode(db);
-    // Numéro de la commande dans le jour (fuseau de Montréal) : le
-    // compteur repart à 1 chaque jour (rapport du jour, v0.7.6).
-    const daily = await db.get(
-      `SELECT COALESCE(MAX(daily_number), 0) + 1 AS next_number FROM orders
-        WHERE (created_at::timestamptz AT TIME ZONE 'America/Toronto')::date
-          = (NOW() AT TIME ZONE 'America/Toronto')::date`,
-    );
-    const dailyNumber = daily?.next_number ?? 1;
+    // Numéro du jour ATOMIQUE (B05, compteur par jour Toronto).
+    const orderDay = torontoDay();
+    const dailyNumber = await nextDailyNumber(db, orderDay);
     const result = await db.run(
       `INSERT INTO orders
          (customer_id, mode, status, address, city, postal_code,
@@ -1245,12 +1341,12 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
           merchant_net_cents, platform_gross_cents,
           distance_meters, distance_source, distance_is_estimate,
           finance_snapshot,
-          created_at, updated_at)
+          created_at, updated_at, order_day)
        VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10,
                $11, $12, $13, $14, $15, $15, $16, $17, $18, $19,
                $20, $21, $22, $23, $24, $26, $27, $28, $29, $30, $31,
                $32, $33, $34, $35, $36, $37, $38, $39, $40, $41,
-               $42::jsonb, $25, $25)
+               $42::jsonb, $25, $25, $43)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -1272,7 +1368,7 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
       finance.subtotal_products_cents, finance.complement_cents,
       finance.courier_guaranteed_cents, finance.merchant_net_cents,
       finance.platform_gross_cents, distanceMeters, distanceSource,
-      snapshot.distance_is_estimate, JSON.stringify(snapshot),
+      snapshot.distance_is_estimate, JSON.stringify(snapshot), orderDay,
     );
     const created = result.rows[0];
     for (const l of lines) {
@@ -1308,8 +1404,11 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
             new Error('quote_consumed'), { code: 'quote_consumed' });
         }
       }
+      // I01 : événement « nouvelle commande » DANS la transaction
+      // (outbox) — jamais perdu entre commit et notification.
+      await queueNewOrder(db, created);
       return created;
-    });
+    }));
   } catch (err) {
     if (err.code === 'quote_consumed') {
       return res.status(409).json({ ok: false, error: 'quote_consumed' });
@@ -1337,19 +1436,16 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
   }
 
   const full = await loadOrderWithItems(order.id, { includeHandoverCode: true, includeCommission: true });
-  // Nouvelle commande : l'admin reçoit une notification push
-  // « Nouvelle commande » (jamais bloquant).
-  notifyNewOrder(full).catch((err) =>
-    console.error('[fcm] notifyNewOrder :', err.message),
-  );
+  // Notification déjà en outbox (transaction) ; réveiller le worker.
+  kickOutboxWorker();
   return res.status(201).json({ ok: true, order: full });
 });
 
 // GET /api/orders/mine — commandes du client connecté.
 ordersRouter.get('/orders/mine', requireAuth, requireVerifiedCustomer, async (req, res) => {
   // Pagination (audit) : ?limit= défaut 100, max 200 ; ?offset=.
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
-  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(req.query.limit)) || 100));
+  const offset = Math.min(100000, Math.max(0, Math.floor(Number(req.query.offset)) || 0));
   const orders = await all(
     `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
             COALESCE(c.email, c.google_email) AS customer_email,
@@ -1384,7 +1480,7 @@ ordersRouter.get('/merchants/me/orders', requireMerchant, requireMerchantBusines
   if (status && !ORDER_STATUSES.includes(status)) {
     return res.status(400).json({ ok: false, error: 'status_invalid' });
   }
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(req.query.limit)) || 100));
   const orders = status
     ? await all(
         `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
@@ -1516,11 +1612,9 @@ ordersRouter.patch(
     }
     const full = await loadOrderWithItems(id, { includeCommission: true });
     if (check.status === 'terminee' && !order.receipt_email_sent_at) {
-      sendOrderReceipt(id).catch((err) => console.error('[receipt]', err.message));
+      await queueReceiptEmail(id);
     }
-    notifyOrderStatusChange(full, check.status).catch((err) =>
-      console.error('[fcm] notifyOrderStatusChange :', err.message),
-    );
+    await queueOrderStatus(full, check.status);
     return res.json({ ok: true, order: full });
   },
 );
@@ -1728,6 +1822,7 @@ ordersRouter.post(
   '/merchants/me/courier-requests',
   requireMerchant,
   requireMerchantBusiness,
+  rateLimit({ max: 60 }),
   async (req, res) => {
     const { error, fields } = validateCourierRequestDetails(req.body);
     if (error) return res.status(400).json({ ok: false, error });
@@ -1739,9 +1834,14 @@ ordersRouter.post(
     if (merchantIdempotencyKey === undefined) {
       return res.status(400).json({ ok: false, error: 'idempotency_key_invalid' });
     }
+    if (!merchantIdempotencyKey && idempotencyKeyRequired()) {
+      return res.status(400).json({
+        ok: false, error: 'idempotency_key_required',
+      });
+    }
     const merchantPayloadHash = merchantIdempotencyKey
       ? crypto.createHash('sha256')
-          .update(JSON.stringify(fields)).digest('hex')
+          .update(canonicalJson(fields)).digest('hex')
       : null;
     if (merchantIdempotencyKey) {
       const existing = await get(
@@ -1777,14 +1877,14 @@ ordersRouter.post(
     const customerId = null;
     const trackingToken = generateTrackingToken();
     const trackingExpiresAt = trackingExpiryFrom(now);
-    const created = await transaction(async (db) => {
+    let created;
+    try {
+      created = await withCodeCollisionRetry(
+        () => transaction(async (db) => {
       const deliveryCode = await generateDeliveryCode(db);
       const handoverCode = await generateHandoverCode(db);
-      const daily = await db.get(
-        `SELECT COALESCE(MAX(daily_number), 0) + 1 AS next_number FROM orders
-          WHERE (created_at::timestamptz AT TIME ZONE 'America/Toronto')::date
-            = (NOW() AT TIME ZONE 'America/Toronto')::date`,
-      );
+      const orderDay = torontoDay();
+      const dailyNumber = await nextDailyNumber(db, orderDay);
       const result = await db.run(
         `INSERT INTO orders
            (customer_id, merchant_id, mode, status, address, city,
@@ -1804,14 +1904,14 @@ ordersRouter.post(
             subtotal_products_cents, complement_cents,
             courier_guaranteed_cents, merchant_net_cents,
             platform_gross_cents, distance_meters, distance_source,
-            distance_is_estimate, finance_snapshot)
+            distance_is_estimate, finance_snapshot, order_day)
          VALUES ($24, $1, 'livraison', 'en_preparation', $2, $3, $4,
                  'Canada', $5, $6, $7, $8, $9, $10, $11, $12, $13,
                  $14, $15, $16, 0, $29, 0, 0, 0, $17, $17, 'distance',
                  $18, $19, $20, $21, NULL, NULL, $22, $23, $23,
                  $23, $23, $25, 'manual_delivery', $26, $27, $28,
                  $30, $17, $31, $32, $33, 0, $34,
-                 'haversine_road_factor_estimate', TRUE, $35::jsonb)
+                 'haversine_road_factor_estimate', TRUE, $35::jsonb, $36)
          RETURNING *`,
         req.merchant.id,
         fields.delivery_address,
@@ -1831,7 +1931,7 @@ ordersRouter.post(
         estimate.delivery_fee_cents,
         fields.amount_cents,
         deliveryCode,
-        daily?.next_number ?? 1,
+        dailyNumber,
         handoverCode,
         fields.payment_method,
         estimate.distance_km,
@@ -1872,6 +1972,7 @@ ordersRouter.post(
           total_cents: fields.amount_cents,
           params: pricing.params,
         }),
+        orderDay,
       );
       const order = result.rows[0];
       await db.run(
@@ -1909,15 +2010,40 @@ ordersRouter.post(
         ],
         metadata: { order_source: 'manual_delivery' },
       });
+      // I01 : demande livreur en outbox, même transaction.
+      await queueCourierRequest(db, order);
       return order;
-    });
+        }));
+    } catch (err) {
+      // Course idempotence commerce : renvoyer la gagnante / 409.
+      if (err.code === '23505' && merchantIdempotencyKey) {
+        const existing = await get(
+          `SELECT id, merchant_idempotency_hash FROM orders
+            WHERE merchant_id = $1 AND merchant_idempotency_key = $2`,
+          req.merchant.id, merchantIdempotencyKey,
+        );
+        if (existing &&
+            existing.merchant_idempotency_hash === merchantPayloadHash) {
+          const full = await loadOrderWithItems(existing.id, {
+            includeCommission: true, includeTracking: true,
+          });
+          return res.status(200).json({
+            ok: true, order: full, idempotent_replay: true,
+          });
+        }
+        if (existing) {
+          return res.status(409).json({
+            ok: false, error: 'idempotency_conflict',
+          });
+        }
+      }
+      throw err;
+    }
     const full = await loadOrderWithItems(created.id, {
       includeCommission: true,
       includeTracking: true,
     });
-    notifyCourierRequest(full).catch((err) =>
-      console.error('[fcm] notifyCourierRequest :', err.message),
-    );
+    kickOutboxWorker();
     // Smart Batching : cycle d'attribution si activé (jamais bloquant).
     import('./batching.js').then((m) => m.maybeRunBatching()).catch(() => {});
     return res.status(201).json({ ok: true, order: full });
@@ -2184,9 +2310,7 @@ ordersRouter.post(
       includeCommission: true,
       includeTracking: true,
     });
-    notifyCourierRequest(full).catch((err) =>
-      console.error('[fcm] notifyCourierRequest :', err.message),
-    );
+    await queueCourierRequest(null, full);
     // Smart Batching : cycle d'attribution si activé (jamais bloquant).
     import('./batching.js').then((m) => m.maybeRunBatching()).catch(() => {});
     return res.json({ ok: true, order: full });
@@ -2196,7 +2320,7 @@ ordersRouter.post(
 // GET /api/orders — toutes les commandes (admin).
 ordersRouter.get('/orders', requireAdmin, async (req, res) => {
   const status = String(req.query.status || '').trim();
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(req.query.limit)) || 100));
   const orders = status && ORDER_STATUSES.includes(status)
     ? await all(
         `SELECT o.*, COALESCE(c.name, c.username) AS customer_name,
@@ -2294,12 +2418,10 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
     throw err;
   }
   if (status === 'terminee' && !order.receipt_email_sent_at) {
-    sendOrderReceipt(id).catch((err) => console.error('[receipt]', err.message));
+    await queueReceiptEmail(id);
   }
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
-  notifyOrderStatusChange(full, status).catch((err) =>
-    console.error('[fcm] notifyOrderStatusChange :', err.message),
-  );
+  await queueOrderStatus(full, status);
   return res.json({ ok: true, order: full });
 });
 
@@ -2471,9 +2593,7 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
   }
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
   if (courierId != null) {
-    notifyCourierAssigned(full).catch((err) =>
-      console.error('[fcm] notifyCourierAssigned :', err.message),
-    );
+    await queueCourierAssigned(full);
   }
   return res.json({ ok: true, order: full });
 });
@@ -2688,9 +2808,7 @@ ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req,
   }
   const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
   if (newStatus !== previousStatus) {
-    notifyOrderStatusChange(full, newStatus).catch((err) =>
-      console.error('[fcm] notifyOrderStatusChange :', err.message),
-    );
+    await queueOrderStatus(full, newStatus);
   }
   return res.json({ ok: true, order: full });
 });
@@ -2770,9 +2888,7 @@ ordersRouter.patch('/orders/:id/items/:itemId/weight', requireAdmin, async (req,
   }
   const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
   if (newStatus !== previousStatus) {
-    notifyOrderStatusChange(full, newStatus).catch((err) =>
-      console.error('[fcm] notifyOrderStatusChange :', err.message),
-    );
+    await queueOrderStatus(full, newStatus);
   }
   return res.json({
     ok: true,

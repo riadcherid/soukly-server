@@ -43,12 +43,11 @@
 // Statuts d'espace : active | pending | documents_required |
 // suspended | refused | not_activated.
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { all, get, run, transaction } from './db.js';
 import { rateLimit } from './rate-limit.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual } from './security.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual, hashPassword, verifyPassword, newPasswordError } from './security.js';
 import { isValidEmail, normalizeEmail } from './email.js';
 import { validateFullAddress } from './address.js';
 import {
@@ -66,6 +65,7 @@ import {
 import { signCourierToken } from './courier.js';
 import { ADMIN_TOKEN } from './admin.js';
 import { revokeAllLinkedSessions } from './identity-sync.js';
+import { anonymizeCustomerData } from './privacy-actions.js';
 
 export const SPACES = ['client', 'merchant', 'courier', 'admin'];
 export const SPACE_STATUSES = [
@@ -854,7 +854,7 @@ identityRouter.post('/auth/v3/login', rateLimit({ max: 30 }), async (req, res) =
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
   const blockKey = `user:${email}`;
-  if (isLoginBlocked(blockKey)) return fail(res, 429, 'too_many_attempts');
+  if (await isLoginBlocked(blockKey)) return fail(res, 429, 'too_many_attempts');
   const user = isValidEmail(email)
     ? await get('SELECT * FROM users WHERE email = $1', email)
     : null;
@@ -872,17 +872,17 @@ identityRouter.post('/auth/v3/login', rateLimit({ max: 30 }), async (req, res) =
       }
     }
     for (const hash of hashes) {
-      if (hash && bcrypt.compareSync(password, hash)) {
+      if (hash && (await verifyPassword(password, hash))) {
         matchedHash = hash;
         break;
       }
     }
   }
   if (!user || !matchedHash) {
-    recordLoginFailure(blockKey);
+    await recordLoginFailure(blockKey);
     return fail(res, 401, 'invalid_credentials');
   }
-  resetLoginFailures(blockKey);
+  await resetLoginFailures(blockKey);
   if (user.status === 'suspended') return fail(res, 403, 'account_suspended');
   let ready = user;
   if (user.password_hash !== matchedHash) {
@@ -1055,7 +1055,7 @@ identityRouter.post('/auth/v3/become', rateLimit({ max: 20 }), async (req, res) 
   // réinitialisation par courriel reste possible).
   const passwordHash =
     user.password_hash ||
-    bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 10);
+    await hashPassword(crypto.randomBytes(32).toString('hex'));
   try {
     if (role === 'client') {
       if (!user.phone) return fail(res, 403, 'phone_required');
@@ -1224,30 +1224,29 @@ identityRouter.delete('/auth/v3/me', async (req, res) => {
   const accounts = await loadLinkedAccounts(user.id);
   await transaction(async (db) => {
     if (accounts.client) {
-      await db.run(
-        `UPDATE customers SET
-           name = 'Compte supprimé', first_name = NULL, last_name = NULL,
-           username = NULL, email = NULL, google_email = NULL,
-           apple_sub = NULL, phone = NULL, password_hash = NULL,
-           bio = NULL, address = NULL, postal_code = NULL,
-           photo_key = NULL, account_status = 'deleted',
-           session_version = session_version + 1
-         WHERE id = $1`,
-        accounts.client.id,
-      );
-      await db.run(
-        `DELETE FROM device_tokens WHERE owner_type = 'client' AND owner_id = $1`,
-        accounts.client.id,
-      );
+      // I02 : anonymisation complète (commandes, avis, messages,
+      // jetons, OAuth) — voir privacy-actions.js.
+      await anonymizeCustomerData(db, accounts.client.id);
     }
     if (accounts.merchant) {
       await db.run(
         `UPDATE merchants SET suspended_at = $1, email = $2, phone = '',
            password_hash = '', session_version = session_version + 1,
+           bank_account_holder = NULL, bank_institution = NULL,
+           bank_transit = NULL, bank_account_ciphertext = NULL,
+           bank_account_last4 = NULL, billing_email = NULL,
+           responsible_name = NULL,
            updated_at = $1
          WHERE id = $3`,
         nowIso(),
         `supprime-${accounts.merchant.id}@soukly.invalid`,
+        accounts.merchant.id,
+      );
+    }
+    if (accounts.merchant) {
+      await db.run(
+        `DELETE FROM device_tokens
+          WHERE owner_type = 'merchant' AND owner_id = $1`,
         accounts.merchant.id,
       );
     }
@@ -1257,6 +1256,13 @@ identityRouter.delete('/auth/v3/me', async (req, res) => {
            phone = NULL, password_hash = '',
            session_version = session_version + 1
          WHERE id = $1`,
+        accounts.courier.id,
+      );
+    }
+    if (accounts.courier) {
+      await db.run(
+        `DELETE FROM device_tokens
+          WHERE owner_type = 'courier' AND owner_id = $1`,
         accounts.courier.id,
       );
     }
