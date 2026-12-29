@@ -21,7 +21,7 @@
 // destinataire livreur : il est enregistré (l'admin peut le lire,
 // le livreur le verra quand il sera assigné).
 import { Router } from 'express';
-import { all, get, run } from './db.js';
+import { all, get, transaction } from './db.js';
 import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { requireCourier, requireCourierBusiness } from './courier.js';
 import { requireAnyAuth } from './notifications.js';
@@ -53,14 +53,32 @@ export function validateMessageBody(value) {
   return { ok: true, body };
 }
 
-async function insertMessage(orderId, senderType, senderId, body) {
-  const now = new Date().toISOString();
-  const result = await run(
-    `INSERT INTO order_messages (order_id, sender_type, sender_id, body, created_at)
-     VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-    orderId, senderType, senderId, body, now,
-  );
-  return result.rows[0];
+/// NOTIF-02 : message + événement outbox dans la même
+/// transaction (verrou commande, statut revérifié sous verrou) —
+/// un crash ne peut plus perdre la notification d'un message
+/// commité, ni notifier un message annulé.
+async function insertMessageWithNotification(
+  orderId, senderType, senderId, body,
+) {
+  return transaction(async (db) => {
+    const order = await db.get(
+      'SELECT * FROM orders WHERE id = $1 FOR UPDATE', orderId);
+    if (!order ||
+        order.status === 'terminee' || order.status === 'annulee') {
+      const err = new Error('order_closed');
+      err.code = 'order_closed';
+      throw err;
+    }
+    const now = new Date().toISOString();
+    const result = await db.run(
+      `INSERT INTO order_messages (order_id, sender_type, sender_id, body, created_at)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      orderId, senderType, senderId, body, now,
+    );
+    const message = result.rows[0];
+    await queueOrderMessage(db, order, senderType, message.id);
+    return message;
+  });
 }
 
 export const messagesRouter = Router();
@@ -80,9 +98,16 @@ messagesRouter.post('/orders/:id/messages', requireAuth, requireVerifiedCustomer
   if (!checked.ok) {
     return res.status(400).json({ ok: false, error: checked.error });
   }
-  const message = await insertMessage(id, 'client', req.customer.id, checked.body);
-  // Notification au livreur assigné (s'il y en a un) — jamais bloquante.
-  await queueOrderMessage(order, 'client', message.id);
+  let message;
+  try {
+    message = await insertMessageWithNotification(
+      id, 'client', req.customer.id, checked.body);
+  } catch (err) {
+    if (err.code === 'order_closed') {
+      return res.status(409).json({ ok: false, error: 'order_closed' });
+    }
+    throw err;
+  }
   return res.status(201).json({ ok: true, message: publicMessage(message) });
 });
 
@@ -106,9 +131,16 @@ messagesRouter.post(
     if (!checked.ok) {
       return res.status(400).json({ ok: false, error: checked.error });
     }
-    const message = await insertMessage(id, 'courier', req.courier.id, checked.body);
-    // Notification au client — jamais bloquante.
-    await queueOrderMessage(order, 'courier', message.id);
+    let message;
+    try {
+      message = await insertMessageWithNotification(
+        id, 'courier', req.courier.id, checked.body);
+    } catch (err) {
+      if (err.code === 'order_closed') {
+        return res.status(409).json({ ok: false, error: 'order_closed' });
+      }
+      throw err;
+    }
     return res.status(201).json({ ok: true, message: publicMessage(message) });
   },
 );

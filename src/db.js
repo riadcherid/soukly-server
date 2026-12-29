@@ -62,6 +62,15 @@ export async function run(sql, ...params) {
   return pool.query(sql, params);
 }
 
+let transactionCommitHook = null;
+
+/// Enregistre un rappel après chaque COMMIT réussi (outbox
+/// NOTIF-02 : réveiller le worker seulement une fois l'événement
+/// réellement commité, jamais avant). Un seul rappel.
+export function setTransactionCommitHook(fn) {
+  transactionCommitHook = fn;
+}
+
 export async function transaction(fn) {
   const client = await pool.connect();
   try {
@@ -73,6 +82,7 @@ export async function transaction(fn) {
     };
     const result = await fn(api);
     await client.query('COMMIT');
+    try { transactionCommitHook?.(); } catch { /* jamais bloquant */ }
     return result;
   } catch (err) {
     await client.query('ROLLBACK');

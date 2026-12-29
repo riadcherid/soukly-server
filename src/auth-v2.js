@@ -405,9 +405,11 @@ function accountSummary(role, row) {
 /// Journalise un événement de sécurité. Ne lève jamais (un échec
 /// de journal ne doit pas bloquer l'authentification) et ne
 /// contient jamais de secret ni de code.
-export async function logSecurityEvent(role, accountId, event, metadata = {}) {
+export async function logSecurityEvent(
+  role, accountId, event, metadata = {}, db = null,
+) {
   try {
-    await run(
+    await (db?.run || run)(
       `INSERT INTO security_events (role, account_id, event, metadata, created_at)
        VALUES ($1, $2, $3, $4::jsonb, $5)`,
       role || null,
@@ -1643,30 +1645,34 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
       return fail(res, 400, 'status_invalid');
     }
     const suspending = hasSuspended ? req.body.suspended : null;
-    const result = await run(
-      `UPDATE merchants SET
-         status = COALESCE($1, status),
-         suspended_at = CASE WHEN $2::boolean IS NULL THEN suspended_at
-                             WHEN $2 THEN $3 ELSE NULL END,
-         session_version = session_version + $4,
-         updated_at = $3
-       WHERE id = $5 RETURNING *`,
-      status,
-      suspending,
-      now,
-      1,
-      id,
-    );
-    updated = result.rows[0];
     event = suspending
       ? 'account_suspended'
       : suspending === false
         ? 'account_reactivated'
         : 'status_changed';
-    await logSecurityEvent(role, id, event, status ? { status } : {});
-    if (status && status !== account.status) {
-      await queueAccountDecision('merchant', id, status);
-    }
+    // NOTIF-02 : décision + journal + outbox, même transaction.
+    updated = await transaction(async (db) => {
+      const result = await db.run(
+        `UPDATE merchants SET
+           status = COALESCE($1, status),
+           suspended_at = CASE WHEN $2::boolean IS NULL THEN suspended_at
+                               WHEN $2 THEN $3 ELSE NULL END,
+           session_version = session_version + $4,
+           updated_at = $3
+         WHERE id = $5 RETURNING *`,
+        status,
+        suspending,
+        now,
+        1,
+        id,
+      );
+      await logSecurityEvent(
+        role, id, event, status ? { status } : {}, db);
+      if (status && status !== account.status) {
+        await queueAccountDecision(db, 'merchant', id, status);
+      }
+      return result.rows[0];
+    });
     return res.json({
       ok: true,
       account: adminAccountSummary(role, updated),
@@ -1682,24 +1688,27 @@ adminAccountsRouter.patch('/accounts/:role/:id', async (req, res) => {
     }
     if (!nextStatus) nextStatus = req.body.suspended ? 'suspendu' : 'approuve';
     const suspending = nextStatus === 'suspendu';
-    const result = await run(
-      `UPDATE couriers SET status = $1,
-         session_version = session_version + $2
-       WHERE id = $3 RETURNING *`,
-      nextStatus,
-      1,
-      id,
-    );
-    updated = result.rows[0];
     event = suspending
       ? 'account_suspended'
       : nextStatus === 'approuve'
         ? 'account_reactivated'
         : 'status_changed';
-    await logSecurityEvent(role, id, event, { status: nextStatus });
-    if (nextStatus !== (account.status || 'approuve')) {
-      await queueAccountDecision('courier', id, nextStatus);
-    }
+    // NOTIF-02 : décision + journal + outbox, même transaction.
+    updated = await transaction(async (db) => {
+      const result = await db.run(
+        `UPDATE couriers SET status = $1,
+           session_version = session_version + $2
+         WHERE id = $3 RETURNING *`,
+        nextStatus,
+        1,
+        id,
+      );
+      await logSecurityEvent(role, id, event, { status: nextStatus }, db);
+      if (nextStatus !== (account.status || 'approuve')) {
+        await queueAccountDecision(db, 'courier', id, nextStatus);
+      }
+      return result.rows[0];
+    });
     return res.json({
       ok: true,
       account: adminAccountSummary(role, updated),

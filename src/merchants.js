@@ -30,7 +30,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
-import { all, get, run } from './db.js';
+import { all, get, run, transaction } from './db.js';
 import { identityStatusForAccount } from './identity-sync.js';
 import { rateLimit } from './rate-limit.js';
 import { JWT_SECRET, JWT_VERIFY_OPTIONS, hashPassword, verifyPassword, newPasswordError, secretStrength } from './security.js';
@@ -1457,18 +1457,23 @@ adminMerchantsRouter.patch('/merchants/:id', async (req, res) => {
   params.push(new Date().toISOString());
   setClauses.push(`updated_at = $${params.length}`);
   params.push(id);
-  const result = await run(
-    `UPDATE merchants SET ${setClauses.join(', ')}
-     WHERE id = $${params.length} RETURNING *`,
-    ...params,
-  );
-  if (result.rows.length === 0) {
+  // NOTIF-02 : décision + événement outbox, même transaction.
+  const updated = await transaction(async (db) => {
+    const result = await db.run(
+      `UPDATE merchants SET ${setClauses.join(', ')}
+       WHERE id = $${params.length} RETURNING *`,
+      ...params,
+    );
+    if (result.rows.length === 0) return null;
+    if (updates.status) {
+      await queueAccountDecision(db, 'merchant', id, updates.status);
+    }
+    return result.rows[0];
+  });
+  if (!updated) {
     return res.status(404).json({ ok: false, error: 'merchant_not_found' });
   }
-  if (updates.status) {
-    await queueAccountDecision('merchant', id, updates.status);
-  }
-  return res.json({ ok: true, merchant: adminMerchant(result.rows[0]) });
+  return res.json({ ok: true, merchant: adminMerchant(updated) });
 });
 
 // POST /api/admin/merchants/bank-encryption/migrate — migration

@@ -210,7 +210,9 @@ test('sans configuration Firebase, l’envoi est ignoré sans lever', async () =
       title: 'Titre',
       body: 'Texte',
     });
-    assert.deepEqual(result, { sent: false, reason: 'fcm_not_configured' });
+    assert.equal(result.sent, false);
+    assert.equal(result.reason, 'fcm_not_configured');
+    assert.equal(result.retryable, true);
     assert.equal(fetch.calls.length, 0);
   } finally {
     resetFcmStateForTests();
@@ -234,7 +236,9 @@ test("un refus de FCM ne lève pas et n'empêche pas l'action", async () => {
       body: 'Texte',
     });
     assert.equal(result.sent, false);
-    assert.equal(result.reason, 'fcm_send_failed');
+    // NOTIF-01 : 404 = jeton invalide, nettoyé, jamais un envoi.
+    assert.equal(result.reason, 'fcm_token_invalid');
+    assert.equal(result.invalidToken, true);
     assert.equal(result.status, 404);
   } finally {
     resetFcmStateForTests();
@@ -260,7 +264,9 @@ test("un échange OAuth2 en échec ne lève pas côté envoi", async () => {
       body: 'Texte',
     });
     assert.equal(result.sent, false);
-    assert.equal(result.reason, 'fcm_send_failed');
+    // NOTIF-01 : échec d'échange OAuth2 = transitoire, retry.
+    assert.equal(result.reason, 'fcm_token_exchange_failed');
+    assert.equal(result.retryable, true);
   } finally {
     resetFcmStateForTests();
     delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;

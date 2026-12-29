@@ -329,6 +329,10 @@ courierRouter.post(
           actorType: 'courier', actorId: req.courier.id,
           metadata: { via: 'request_accept' },
         });
+        // NOTIF-02 : notification dans la même transaction.
+        await queueCourierRequestAccepted(
+          db, result.rows[0],
+          req.courier.name || req.courier.username);
       });
     } catch (err) {
       if (err.status) {
@@ -337,8 +341,6 @@ courierRouter.post(
       throw err;
     }
     const full = await loadOrderWithItems(id, { includeCourierPay: true });
-    await queueCourierRequestAccepted(
-      full, req.courier.name || req.courier.username);
     // Lien de suivi partagé manuellement par le commerce ; envoi
     // SMS = phase SMS en dernier, hook sans envoi pour l'instant.
     notifyTrackingLinkSms(full).catch(() => {});
@@ -387,6 +389,8 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
       fromStatus: order.status, toStatus: 'en_livraison',
       actorType: 'courier', actorId: req.courier.id,
     });
+    // NOTIF-02 : « livreur en route » dans la même transaction.
+    await queueOrderStatus(db, result.rows[0], 'en_livraison');
     return result.rows[0];
   });
   if (!started) {
@@ -401,8 +405,6 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
     });
   }
   const full = await loadOrderWithItems(id);
-  // Livreur en route : le client est averti par notification push.
-  await queueOrderStatus(full, 'en_livraison');
   return res.json({ ok: true, order: full });
 });
 
@@ -581,6 +583,17 @@ async function finalizeDelivery(order, {
       actorType: 'courier', actorId: courierId ?? order.courier_id,
       metadata: { via_dropoff: viaDropoff, dropoff_authorized: dropoffAuthorized },
     });
+    // NOTIF-02 : reçu + notification de fin, même transaction
+    // que la clôture — un crash après commit ne perd ni l'un ni
+    // l'autre.
+    if (!updated.rows[0].receipt_email_sent_at) {
+      await queueReceiptEmail(db, order.id);
+    }
+    if (viaDropoff) {
+      await queueDropoff(db, updated.rows[0]);
+    } else {
+      await queueOrderStatus(db, updated.rows[0], 'terminee');
+    }
     return { transitioned: true };
   });
   if (!outcome.transitioned) {
@@ -592,16 +605,7 @@ async function finalizeDelivery(order, {
     throw orderError(409, isClosedOrderStatus(fresh?.status)
       ? 'order_closed' : 'transition_invalid');
   }
-  if (!order.receipt_email_sent_at) {
-    await queueReceiptEmail(order.id);
-  }
-  const finished = await loadOrderWithItems(order.id);
-  if (viaDropoff) {
-    await queueDropoff(finished);
-  } else {
-    await queueOrderStatus(finished, 'terminee');
-  }
-  return finished;
+  return loadOrderWithItems(order.id);
 }
 
 // POST /api/courier/deliveries/{id}/confirm — confirmer la remise

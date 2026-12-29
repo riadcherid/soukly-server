@@ -191,30 +191,39 @@ async function expireOffers(db, nowIso) {
 /// Met à jour les ETA des commandes d'un plan et prévient le
 /// client si son ETA recule d'au moins le seuil (notification de
 /// retard, sans aucune donnée des autres clients).
-async function applyPlanEtas(db, plan, { notifyDelay = true } = {}) {
+/// NOTIF-02 : mise à jour ETA + alerte de retard atomiques —
+/// dans la transaction de l'appelant si `db` est fourni
+/// (acceptation/assignation), sinon une transaction par commande
+/// (position vivante : l'ETA commité et son alerte ne peuvent
+/// pas être séparés par un crash).
+async function applyPlanEtas(plan, { notifyDelay = true, db = null } = {}) {
   if (!plan?.deliveries) return;
   for (const [orderId, etaMs] of Object.entries(plan.deliveries)) {
     const etaIso = new Date(etaMs).toISOString();
-    const before = await db.get(
-      'SELECT customer_id, estimated_delivery_at, status FROM orders WHERE id = $1',
-      Number(orderId),
-    );
-    await db.run(
-      'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
-      etaIso, Number(orderId),
-    );
-    const beforeMs = toMs(before?.estimated_delivery_at);
-    if (
-      notifyDelay && before?.customer_id && beforeMs != null &&
-      etaMs - beforeMs >= DELAY_NOTIFY_THRESHOLD_MINUTES * 60000 &&
-      ACTIVE_STATUSES.includes(before.status)
-    ) {
-      await queuePush('client', before.customer_id, {
-        title: 'Livraison légèrement retardée',
-        body: 'Votre heure estimée de livraison a été mise à jour dans le suivi.',
-        data: { type: 'delivery_delay', order_id: String(orderId) },
-      }, `delivery_delay:${orderId}:${etaIso}`);
-    }
+    const apply = async (tx) => {
+      const before = await tx.get(
+        'SELECT customer_id, estimated_delivery_at, status FROM orders WHERE id = $1 FOR UPDATE',
+        Number(orderId),
+      );
+      await tx.run(
+        'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
+        etaIso, Number(orderId),
+      );
+      const beforeMs = toMs(before?.estimated_delivery_at);
+      if (
+        notifyDelay && before?.customer_id && beforeMs != null &&
+        etaMs - beforeMs >= DELAY_NOTIFY_THRESHOLD_MINUTES * 60000 &&
+        ACTIVE_STATUSES.includes(before.status)
+      ) {
+        await queuePush(tx, 'client', before.customer_id, {
+          title: 'Livraison légèrement retardée',
+          body: 'Votre heure estimée de livraison a été mise à jour dans le suivi.',
+          data: { type: 'delivery_delay', order_id: String(orderId) },
+        }, `delivery_delay:${orderId}:${etaIso}`);
+      }
+    };
+    if (db) await apply(db);
+    else await transaction(apply);
   }
 }
 
@@ -325,6 +334,21 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
           courierPayBreakdown(row).tip_cents,
           courierPayBreakdown(row).complement_cents,
         );
+        // NOTIF-02 : ETA + notification d'offre, même
+        // transaction que la création de l'offre.
+        await tx.run(
+          'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
+          evaluation.candidate_eta_at, row.id,
+        );
+        await queuePush(tx, 'courier', courier.id, {
+          title: 'Commande supplémentaire proposée',
+          body: 'Une commande sur votre trajet vous est proposée dans l’espace livreur.',
+          data: {
+            type: 'batching_offer',
+            offer_id: String(inserted.rows[0].id),
+            order_id: String(row.id),
+          },
+        }, `batching_offer:${inserted.rows[0].id}`);
         return inserted.rows[0];
       });
     } catch (err) {
@@ -334,15 +358,6 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
     if (!offer) continue;
     offersCreated += 1;
     courier.active_orders.push(candidate);
-    await run(
-      'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
-      evaluation.candidate_eta_at, row.id,
-    );
-    await queuePush('courier', courier.id, {
-      title: 'Commande supplémentaire proposée',
-      body: 'Une commande sur votre trajet vous est proposée dans l’espace livreur.',
-      data: { type: 'batching_offer', offer_id: String(offer.id), order_id: String(row.id) },
-    }, `batching_offer:${offer.id}`);
   }
   return { enabled: true, mode, offers_created: offersCreated, waiting, pending: pending.length };
 }
@@ -421,7 +436,7 @@ export async function recordLivePosition(courierId, lat, lng) {
     orders: rows.map((r) => toEngineOrder(r, config)),
     config,
   });
-  if (plan) await applyPlanEtas({ get, run }, plan);
+  if (plan) await applyPlanEtas(plan);
   return plan;
 }
 
@@ -692,6 +707,12 @@ batchingRouter.post(
            WHERE id = $2`,
           nowIso, offerId,
         );
+        // NOTIF-02 : ETA/alertes + notification d'acceptation,
+        // même transaction que l'attribution.
+        await applyPlanEtas(evaluation.plan, { db: tx });
+        await queueCourierRequestAccepted(
+          tx, { ...order, courier_id: req.courier.id },
+          req.courier.name || req.courier.username);
         return { status: 200, orderId: order.id, plan: evaluation.plan, mode };
       });
     } catch (err) {
@@ -704,10 +725,7 @@ batchingRouter.post(
         ok: false, error: outcome.error, reasons: outcome.reasons,
       });
     }
-    await applyPlanEtas({ get, run }, outcome.plan);
     const full = await loadOrderWithItems(outcome.orderId);
-    await queueCourierRequestAccepted(
-      full, req.courier.name || req.courier.username);
     return res.json({ ok: true, order: full, mode: outcome.mode, steps: outcome.plan.steps });
   },
 );
@@ -1013,6 +1031,16 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
         throw err;
       }
       if (!assigned) return { status: 409, error: 'request_closed' };
+      // NOTIF-02 : ETA/alertes + notification d'assignation,
+      // même transaction que l'attribution manuelle.
+      if (evaluation.feasible) {
+        await applyPlanEtas(evaluation.plan, { db: tx });
+      }
+      await queuePush(tx, 'courier', courierId, {
+        title: 'Nouvelle livraison assignée',
+        body: 'Une commande vous a été assignée par Soukly.',
+        data: { type: 'batching_manual_assign', order_id: String(orderId) },
+      }, `batching_manual_assign:${orderId}:${courierId}:${nowIso}`);
       return {
         status: 200, orderId, mode,
         plan: evaluation.feasible ? evaluation.plan : null,
@@ -1029,18 +1057,12 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
       ok: false, error: outcome.error, reasons: outcome.reasons,
     });
   }
-  if (outcome.plan) await applyPlanEtas({ get, run }, outcome.plan);
   await logAdminEvent(req, 'batching_manual_assign', {
     order_id: orderId, courier_id: courierId, forced: outcome.forced,
   });
   const full = await loadOrderWithItems(orderId, {
     includeHandoverCode: true, includeCommission: true,
   });
-  await queuePush('courier', courierId, {
-    title: 'Nouvelle livraison assignée',
-    body: 'Une commande vous a été assignée par Soukly.',
-    data: { type: 'batching_manual_assign', order_id: String(orderId) },
-  }, `batching_manual_assign:${orderId}:${courierId}:${Date.now()}`);
   return res.json({
     ok: true, order: full, mode: outcome.mode,
     forced: outcome.forced, reasons: outcome.reasons,

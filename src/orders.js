@@ -1628,6 +1628,12 @@ ordersRouter.patch(
           fromStatus: order.status, toStatus: check.status,
           actorType: 'merchant', actorId: req.merchant.id,
         });
+        // NOTIF-02 : reçu + notification, même transaction.
+        if (check.status === 'terminee' &&
+            !updated.receipt_email_sent_at) {
+          await queueReceiptEmail(db, id);
+        }
+        await queueOrderStatus(db, updated, check.status);
       });
     } catch (err) {
       if (err.code === 'transition_invalid') {
@@ -1636,10 +1642,6 @@ ordersRouter.patch(
       throw err;
     }
     const full = await loadOrderWithItems(id, { includeCommission: true });
-    if (check.status === 'terminee' && !order.receipt_email_sent_at) {
-      await queueReceiptEmail(id);
-    }
-    await queueOrderStatus(full, check.status);
     return res.json({ ok: true, order: full });
   },
 );
@@ -2231,88 +2233,107 @@ ordersRouter.post(
       }
     }
     const now = new Date().toISOString();
-    // Commande marketplace avec snapshot financier : les détails
-    // de ramassage/livraison peuvent être précisés, jamais les
-    // montants figés (total, frais, snapshot immuables).
-    const result = details && order.finance_snapshot
-      ? await run(
-          `UPDATE orders
-           SET courier_requested_at = $1, updated_at = $1,
-               pickup_address = $4, pickup_city = $5,
-               pickup_postal_code = $6, pickup_latitude = $7,
-               pickup_longitude = $8, package_details = $9,
-               note = $10
-           WHERE id = $2 AND merchant_id = $3
-             AND courier_id IS NULL AND courier_requested_at IS NULL
-             AND status IN ('en_preparation', 'prete')
-           RETURNING *`,
-          now, id, req.merchant.id,
-          details.pickup_address, details.pickup_city,
-          details.pickup_postal_code || null,
-          details.pickup_latitude, details.pickup_longitude,
-          details.package_details, details.notes || null,
-        )
-      : details
-      ? await run(
-          `UPDATE orders
-           SET courier_requested_at = $1, updated_at = $1,
-               pickup_address = $4, pickup_city = $5,
-               pickup_postal_code = $6, pickup_latitude = $7,
-               pickup_longitude = $8, address = $9, city = $10,
-               postal_code = $11, delivery_latitude = $12,
-               delivery_longitude = $13, client_name = $14,
-               phone = $15, package_details = $16,
-               total_cents = $17, estimated_total_cents = $17,
-               payment_method = $18, note = $19,
-               delivery_fee_cents = $20, delivery_distance_km = $21
-           WHERE id = $2 AND merchant_id = $3
-             AND courier_id IS NULL AND courier_requested_at IS NULL
-             AND status IN ('en_preparation', 'prete')
-           RETURNING *`,
-          now,
-          id,
-          req.merchant.id,
-          details.pickup_address,
-          details.pickup_city,
-          details.pickup_postal_code || null,
-          details.pickup_latitude,
-          details.pickup_longitude,
-          details.delivery_address,
-          details.delivery_city,
-          details.delivery_postal_code || null,
-          details.delivery_latitude,
-          details.delivery_longitude,
-          details.client_name,
-          details.client_phone,
-          details.package_details,
-          details.amount_cents,
-          details.payment_method,
-          details.notes || null,
-          estimate.delivery_fee_cents,
-          estimate.distance_km,
-        )
-      : await run(
-          `UPDATE orders
-           SET courier_requested_at = $1, updated_at = $1,
-               pickup_address = COALESCE(pickup_address, $4),
-               pickup_city = COALESCE(pickup_city, $5),
-               pickup_postal_code = COALESCE(pickup_postal_code, $6),
-               pickup_latitude = COALESCE(pickup_latitude, $7),
-               pickup_longitude = COALESCE(pickup_longitude, $8)
-           WHERE id = $2 AND merchant_id = $3
-             AND courier_id IS NULL AND courier_requested_at IS NULL
-             AND status IN ('en_preparation', 'prete')
-           RETURNING *`,
-          now,
-          id,
-          req.merchant.id,
-          req.merchant.address || null,
-          req.merchant.city || null,
-          req.merchant.postal_code || null,
-          req.merchant.latitude ?? null,
-          req.merchant.longitude ?? null,
-        );
-    if (result.rows.length === 0) {
+    // NOTIF-02 : demande + jeton de suivi + événement outbox,
+    // même transaction — un crash ne perd plus la demande
+    // commise sans notification aux livreurs.
+    const requested = await transaction(async (db) => {
+      // Commande marketplace avec snapshot financier : les détails
+      // de ramassage/livraison peuvent être précisés, jamais les
+      // montants figés (total, frais, snapshot immuables).
+      const result = details && order.finance_snapshot
+        ? await db.run(
+            `UPDATE orders
+             SET courier_requested_at = $1, updated_at = $1,
+                 pickup_address = $4, pickup_city = $5,
+                 pickup_postal_code = $6, pickup_latitude = $7,
+                 pickup_longitude = $8, package_details = $9,
+                 note = $10
+             WHERE id = $2 AND merchant_id = $3
+               AND courier_id IS NULL AND courier_requested_at IS NULL
+               AND status IN ('en_preparation', 'prete')
+             RETURNING *`,
+            now, id, req.merchant.id,
+            details.pickup_address, details.pickup_city,
+            details.pickup_postal_code || null,
+            details.pickup_latitude, details.pickup_longitude,
+            details.package_details, details.notes || null,
+          )
+        : details
+        ? await db.run(
+            `UPDATE orders
+             SET courier_requested_at = $1, updated_at = $1,
+                 pickup_address = $4, pickup_city = $5,
+                 pickup_postal_code = $6, pickup_latitude = $7,
+                 pickup_longitude = $8, address = $9, city = $10,
+                 postal_code = $11, delivery_latitude = $12,
+                 delivery_longitude = $13, client_name = $14,
+                 phone = $15, package_details = $16,
+                 total_cents = $17, estimated_total_cents = $17,
+                 payment_method = $18, note = $19,
+                 delivery_fee_cents = $20, delivery_distance_km = $21
+             WHERE id = $2 AND merchant_id = $3
+               AND courier_id IS NULL AND courier_requested_at IS NULL
+               AND status IN ('en_preparation', 'prete')
+             RETURNING *`,
+            now,
+            id,
+            req.merchant.id,
+            details.pickup_address,
+            details.pickup_city,
+            details.pickup_postal_code || null,
+            details.pickup_latitude,
+            details.pickup_longitude,
+            details.delivery_address,
+            details.delivery_city,
+            details.delivery_postal_code || null,
+            details.delivery_latitude,
+            details.delivery_longitude,
+            details.client_name,
+            details.client_phone,
+            details.package_details,
+            details.amount_cents,
+            details.payment_method,
+            details.notes || null,
+            estimate.delivery_fee_cents,
+            estimate.distance_km,
+          )
+        : await db.run(
+            `UPDATE orders
+             SET courier_requested_at = $1, updated_at = $1,
+                 pickup_address = COALESCE(pickup_address, $4),
+                 pickup_city = COALESCE(pickup_city, $5),
+                 pickup_postal_code = COALESCE(pickup_postal_code, $6),
+                 pickup_latitude = COALESCE(pickup_latitude, $7),
+                 pickup_longitude = COALESCE(pickup_longitude, $8)
+             WHERE id = $2 AND merchant_id = $3
+               AND courier_id IS NULL AND courier_requested_at IS NULL
+               AND status IN ('en_preparation', 'prete')
+             RETURNING *`,
+            now,
+            id,
+            req.merchant.id,
+            req.merchant.address || null,
+            req.merchant.city || null,
+            req.merchant.postal_code || null,
+            req.merchant.latitude ?? null,
+            req.merchant.longitude ?? null,
+          );
+      if (result.rows.length === 0) return null;
+      // Suivi client : jeton de lien si absent, avec expiration.
+      // B03 : aucun rattachement automatique par numéro saisi.
+      await db.run(
+        `UPDATE orders
+SET tracking_token=<redacted>
+                tracking_expires_at = COALESCE(tracking_expires_at, $2)
+          WHERE id = $3`,
+        generateTrackingToken(),
+        trackingExpiryFrom(now),
+        id,
+      );
+      await queueCourierRequest(db, result.rows[0]);
+      return result.rows[0];
+    });
+    if (!requested) {
       // Course perdue : relire pour dire la vraie raison.
       const fresh = await get('SELECT * FROM orders WHERE id = $1', id);
       const recheck = validateCourierRequest(fresh);
@@ -2320,22 +2341,10 @@ ordersRouter.post(
         .status(409)
         .json({ ok: false, error: recheck.error || 'courier_already_requested' });
     }
-    // Suivi client : jeton de lien si absent, avec expiration.
-    // B03 : aucun rattachement automatique par numéro saisi.
-    await run(
-      `UPDATE orders
-          SET tracking_token = COALESCE(tracking_token, $1),
-              tracking_expires_at = COALESCE(tracking_expires_at, $2)
-        WHERE id = $3`,
-      generateTrackingToken(),
-      trackingExpiryFrom(now),
-      id,
-    );
     const full = await loadOrderWithItems(id, {
       includeCommission: true,
       includeTracking: true,
     });
-    await queueCourierRequest(null, full);
     // Smart Batching : cycle d'attribution si activé (jamais bloquant).
     import('./batching.js').then((m) => m.maybeRunBatching()).catch(() => {});
     return res.json({ ok: true, order: full });
@@ -2435,6 +2444,12 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
         orderId: id, eventType: 'status_transition',
         fromStatus: order.status, toStatus: status, actorType: 'admin',
       });
+      // NOTIF-02 : reçu + notification, même transaction.
+      if (status === 'terminee' &&
+          !updated.rows[0].receipt_email_sent_at) {
+        await queueReceiptEmail(db, id);
+      }
+      await queueOrderStatus(db, updated.rows[0], status);
     });
   } catch (err) {
     if (err.code === 'transition_invalid') {
@@ -2442,11 +2457,7 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
     }
     throw err;
   }
-  if (status === 'terminee' && !order.receipt_email_sent_at) {
-    await queueReceiptEmail(id);
-  }
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
-  await queueOrderStatus(full, status);
   return res.json({ ok: true, order: full });
 });
 
@@ -2598,6 +2609,10 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
         actorType: 'admin',
         metadata: { courier_id: courierId },
       });
+      // NOTIF-02 : notification d'assignation, même transaction.
+      if (courierId != null) {
+        await queueCourierAssigned(db, updated.rows[0]);
+      }
     });
   } catch (err) {
     if (err.status) {
@@ -2606,9 +2621,6 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
     throw err;
   }
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
-  if (courierId != null) {
-    await queueCourierAssigned(full);
-  }
   return res.json({ ok: true, order: full });
 });
 
@@ -2813,6 +2825,12 @@ ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req,
           replacement_product_id: replacement?.id ?? null,
         },
       });
+      // NOTIF-02 : notification de statut, même transaction.
+      if (newStatus !== previousStatus) {
+        const fresh = await db.get(
+          'SELECT * FROM orders WHERE id = $1', orderId);
+        await queueOrderStatus(db, fresh, newStatus);
+      }
     });
   } catch (err) {
     if (err.status) {
@@ -2821,9 +2839,6 @@ ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req,
     throw err;
   }
   const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
-  if (newStatus !== previousStatus) {
-    await queueOrderStatus(full, newStatus);
-  }
   return res.json({ ok: true, order: full });
 });
 
@@ -2892,6 +2907,12 @@ ordersRouter.patch('/orders/:id/items/:itemId/weight', requireAdmin, async (req,
         actorType: 'admin',
         metadata: { item_id: itemId, weight_grams },
       });
+      // NOTIF-02 : notification de statut, même transaction.
+      if (newStatus !== previousStatus) {
+        const fresh = await db.get(
+          'SELECT * FROM orders WHERE id = $1', orderId);
+        await queueOrderStatus(db, fresh, newStatus);
+      }
       return result;
     });
   } catch (err) {
@@ -2901,9 +2922,6 @@ ordersRouter.patch('/orders/:id/items/:itemId/weight', requireAdmin, async (req,
     throw err;
   }
   const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
-  if (newStatus !== previousStatus) {
-    await queueOrderStatus(full, newStatus);
-  }
   return res.json({
     ok: true,
     order: full,

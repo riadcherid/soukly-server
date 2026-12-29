@@ -22,7 +22,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { requireAdmin } from './admin.js';
-import { JWT_SECRET, JWT_VERIFY_OPTIONS, safeEqual } from './security.js';
+import { JWT_SECRET, JWT_VERIFY_OPTIONS, redactForLog, safeEqual } from './security.js';
 import { sessionVersionMatches } from './verification.js';
 import { all, get, run } from './db.js';
 
@@ -82,7 +82,7 @@ async function cleanupStaleToken(token) {
     if (tokenCleanupImpl) return await tokenCleanupImpl(token);
     await run('DELETE FROM device_tokens WHERE token = $1', token);
   } catch (err) {
-    console.error('[fcm] nettoyage jeton périmé :', err.message);
+    console.error('[fcm] nettoyage jeton périmé :', redactForLog(err.message));
   }
 }
 
@@ -194,10 +194,11 @@ export async function fcmAccessToken() {
     }),
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(
-      `fcm_token_exchange_failed: ${res.status} ${text.slice(0, 200)}`,
-    );
+    // Corps jamais journalisé ni propagé (NOTIF-01) : statut seul.
+    await res.text().catch(() => '');
+    const err = new Error(`fcm_token_exchange_failed:${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   const json = await res.json();
   cachedAccessToken = {
@@ -211,17 +212,72 @@ export async function fcmAccessToken() {
 // Envoi FCM
 // ---------------------------------------------------------------------------
 
+/// Classification d'un échec FCM (NOTIF-01, revue 0.9.3) :
+/// - jeton invalide (404 / UNREGISTERED / SENDER_ID_MISMATCH) :
+///   nettoyage du jeton, jamais compté comme un envoi ;
+/// - transitoire (réseau, échange OAuth2, 408/429/5xx, 401/403
+///   d'authentification fournisseur) : retry avec backoff outbox ;
+/// - permanent (autre 4xx, ex. charge utile refusée) : pas de
+///   retry utile, l'événement part en 'dead' visible.
+/// Le corps de la réponse FCM n'est jamais journalisé (il peut
+/// contenir des détails d'erreur) : statut + code seulement.
+export function classifyFcmFailure(status, errorCode = null) {
+  if (status === 404 || errorCode === 'UNREGISTERED' ||
+      errorCode === 'SENDER_ID_MISMATCH') {
+    return { reason: 'fcm_token_invalid', invalidToken: true, retryable: false };
+  }
+  if (status === 429) {
+    return { reason: 'fcm_rate_limited', invalidToken: false, retryable: true };
+  }
+  if (status == null || status === 408 || status === 401 ||
+      status === 403 || status >= 500) {
+    return { reason: 'fcm_unavailable', invalidToken: false, retryable: true };
+  }
+  return { reason: 'fcm_send_failed', invalidToken: false, retryable: false };
+}
+
+function parseFcmErrorCode(text) {
+  try {
+    const parsed = JSON.parse(text);
+    const details = parsed?.error?.details;
+    if (Array.isArray(details)) {
+      for (const detail of details) {
+        if (detail?.errorCode) return String(detail.errorCode);
+      }
+    }
+    return parsed?.error?.status ? String(parsed.error.status) : null;
+  } catch {
+    return null;
+  }
+}
+
+/// Empreinte non réversible d'un destinataire pour le suivi de
+/// livraison partielle outbox (NOTIF-01) : permet de ne pas
+/// renvoyer aux appareils déjà servis lors d'un retry, sans
+/// stocker le jeton FCM dans le payload.
+export function tokenFingerprint(context, token) {
+  return crypto.createHash('sha256')
+    .update(`${context || ''}\0${token}`)
+    .digest('hex');
+}
+
 /// Envoie UN message FCM (API HTTP v1). Ne lève jamais : renvoie
-/// { sent: true } ou { sent: false, reason }.
+/// { sent: true } ou { sent: false, reason, status?, retryable,
+/// invalidToken } — l'appelant outbox décide retry/dead, jamais
+/// un faux succès (NOTIF-01).
 /// `data` : charge utile lue par l'appli au tap (type, order_id, role).
 /// `sound` : son choisi par le destinataire ('default' | 'long' |
 /// 'alarme', v0.7.10) — canal + son FCM mappés, repli 'default'.
 export async function sendFcmMessage({ token, title, body, data, sound }) {
   const sa = loadServiceAccount();
-  if (!sa) return { sent: false, reason: 'fcm_not_configured' };
+  if (!sa) {
+    return { sent: false, reason: 'fcm_not_configured', retryable: true, invalidToken: false };
+  }
   try {
     const accessToken = await fcmAccessToken();
-    if (!accessToken) return { sent: false, reason: 'fcm_not_configured' };
+    if (!accessToken) {
+      return { sent: false, reason: 'fcm_not_configured', retryable: true, invalidToken: false };
+    }
     const { channelId, fcmSound } = notificationSoundSettings(sound);
     const res = await fetchImpl(
       `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`,
@@ -249,22 +305,77 @@ export async function sendFcmMessage({ token, title, body, data, sound }) {
     );
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      console.error('[fcm] envoi refusé', res.status, text.slice(0, 200));
-      return { sent: false, reason: 'fcm_send_failed', status: res.status };
+      const errorCode = parseFcmErrorCode(text);
+      const classified = classifyFcmFailure(res.status, errorCode);
+      console.error(
+        '[fcm] envoi refusé', res.status,
+        errorCode || classified.reason,
+      );
+      return {
+        sent: false, status: res.status, errorCode, ...classified,
+      };
     }
     return { sent: true };
   } catch (err) {
-    console.error('[fcm] erreur d’envoi :', err.message);
-    return { sent: false, reason: 'fcm_send_failed', error: err.message };
+    // Panne réseau / échange OAuth2 : transitoire, retry outbox.
+    // Message journalisé expurgé, jamais le jeton ni le contenu.
+    console.error('[fcm] erreur d’envoi :', redactForLog(err.message));
+    const classified = classifyFcmFailure(err.status ?? null);
+    const exchangeFailed =
+      err.message?.startsWith('fcm_token_exchange_failed');
+    return {
+      sent: false, status: err.status ?? null, ...classified,
+      // Échange OAuth2 refusé (config/compte de service) : la
+      // configuration peut être corrigée, retry puis dead visible.
+      ...(exchangeFailed
+        ? { reason: 'fcm_token_exchange_failed', retryable: true }
+        : {}),
+    };
   }
 }
 
-async function sendToTokens(tokenRows, { title, body, data }) {
-  if (!tokenRows || tokenRows.length === 0) {
-    return { attempted: 0, sent: 0 };
+/// Résultat vide / fusion de résultats d'envoi détaillés.
+export function emptyPushResult() {
+  return {
+    attempted: 0, sent: 0, already_sent: 0, invalid_cleaned: 0,
+    failures: [], sent_fingerprints: [],
+  };
+}
+
+export function mergePushResults(target, source) {
+  if (!source) return target;
+  target.attempted += source.attempted || 0;
+  target.sent += source.sent || 0;
+  target.already_sent += source.already_sent || 0;
+  target.invalid_cleaned += source.invalid_cleaned || 0;
+  target.failures.push(...(source.failures || []));
+  target.sent_fingerprints.push(...(source.sent_fingerprints || []));
+  if (source.skipped && !target.skipped) target.skipped = source.skipped;
+  return target;
+}
+
+async function sendToTokens(tokenRows, { title, body, data }, {
+  context = '', excludeFingerprints = null,
+} = {}) {
+  const result = emptyPushResult();
+  if (!tokenRows || tokenRows.length === 0) return result;
+  const excluded = new Set(excludeFingerprints || []);
+  const pending = [];
+  for (const row of tokenRows) {
+    const rowContext = row.owner_type
+      ? `${row.owner_type}:${row.owner_id ?? 'admin'}`
+      : context;
+    const fingerprint = tokenFingerprint(rowContext, row.token);
+    if (excluded.has(fingerprint)) {
+      result.already_sent += 1;
+    } else {
+      pending.push({ row, fingerprint });
+    }
   }
+  result.attempted = pending.length;
+  if (pending.length === 0) return result;
   const results = await Promise.allSettled(
-    tokenRows.map((row) =>
+    pending.map(({ row }) =>
       sendFcmMessage({
         token: row.token,
         title,
@@ -274,37 +385,39 @@ async function sendToTokens(tokenRows, { title, body, data }) {
       }),
     ),
   );
-  const sent = results.filter(
-    (r) => r.status === 'fulfilled' && r.value.sent,
-  ).length;
-  // Diagnostic 2026-12-27 : un échec d'envoi doit laisser une trace
-  // claire dans les journaux Render (avant, « fcm_not_configured »
-  // disparaissait sans bruit et on ne savait pas pourquoi rien
-  // n'arrivait). Jamais le jeton ni le contenu du message.
-  if (sent < tokenRows.length) {
-    const reasons = results
-      .map((r) =>
-        r.status === 'fulfilled'
-          ? r.value.sent
-            ? null
-            : r.value.reason || 'inconnu'
-          : 'exception',
-      )
-      .filter(Boolean);
+  const cleanups = [];
+  results.forEach((r, i) => {
+    const { row, fingerprint } = pending[i];
+    if (r.status === 'fulfilled' && r.value.sent) {
+      result.sent += 1;
+      result.sent_fingerprints.push(fingerprint);
+      return;
+    }
+    const failure = r.status === 'fulfilled'
+      ? r.value
+      : { reason: 'fcm_unavailable', retryable: true, invalidToken: false };
+    result.failures.push({
+      fingerprint,
+      reason: failure.reason || 'fcm_send_failed',
+      status: failure.status ?? null,
+      retryable: failure.retryable === true,
+      invalid_token: failure.invalidToken === true,
+    });
+    if (failure.invalidToken) {
+      cleanups.push(
+        cleanupStaleToken(row.token)
+          .then(() => { result.invalid_cleaned += 1; }),
+      );
+    }
+  });
+  await Promise.allSettled(cleanups);
+  if (result.failures.length > 0) {
+    const reasons = result.failures.map((f) => f.reason);
     console.warn(
-      `[fcm] envoi partiel/échoué : ${sent}/${tokenRows.length} envoyé(s), raisons : ${[...new Set(reasons)].join(', ')}`,
+      `[fcm] envoi partiel/échoué : ${result.sent}/${result.attempted} envoyé(s), raisons : ${[...new Set(reasons)].join(', ')}`,
     );
   }
-  // Audit : jeton désinstallé/périmé (404 FCM) — le retirer pour
-  // ne pas réessayer à chaque notification.
-  await Promise.allSettled(
-    results.map((r, i) =>
-      r.status === 'fulfilled' && r.value.status === 404
-        ? cleanupStaleToken(tokenRows[i].token)
-        : Promise.resolve(),
-    ),
-  );
-  return { attempted: tokenRows.length, sent };
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +488,7 @@ export async function deleteDeviceToken(token, ownerType, ownerId) {
 
 async function tokensForOwner(ownerType, ownerId) {
   const rows = await all(
-    'SELECT token, sound FROM device_tokens WHERE owner_type = $1 AND owner_id = $2',
+    'SELECT token, sound, owner_type, owner_id FROM device_tokens WHERE owner_type = $1 AND owner_id = $2',
     ownerType,
     ownerId,
   );
@@ -386,7 +499,7 @@ async function tokensForOwner(ownerType, ownerId) {
 /// d'un commerce, v29) : la demande part aux livreurs disponibles.
 async function tokensForApprovedCouriers() {
   return all(
-    `SELECT dt.token, dt.sound FROM device_tokens dt
+    `SELECT dt.token, dt.sound, dt.owner_type, dt.owner_id FROM device_tokens dt
      JOIN couriers c ON c.id = dt.owner_id
      WHERE dt.owner_type = 'courier'
        AND (c.status IS NULL OR c.status = 'approuve')`,
@@ -395,7 +508,7 @@ async function tokensForApprovedCouriers() {
 
 async function tokensForAdmins() {
   const rows = await all(
-    "SELECT token, sound FROM device_tokens WHERE owner_type = 'admin'",
+    "SELECT token, sound, owner_type, owner_id FROM device_tokens WHERE owner_type = 'admin'",
   );
   return rows;
 }
@@ -438,61 +551,81 @@ export async function customerWantsOrderUpdates(customerId) {
   }
 }
 
+function pushFailureResult() {
+  // Erreur base/lecture jetons : transitoire pour l'outbox
+  // (NOTIF-01), jamais un succès silencieux.
+  const result = emptyPushResult();
+  result.attempted = 1;
+  result.failures.push({
+    fingerprint: null, reason: 'fcm_unavailable', status: null,
+    retryable: true, invalid_token: false,
+  });
+  return result;
+}
+
 export async function notifyCustomer(
-  customerId, { title, body, data, category = 'order_updates' },
+  customerId, { title, body, data, category = 'order_updates' }, options = {},
 ) {
   try {
     if (category === 'order_updates' &&
         !(await customerWantsOrderUpdates(customerId))) {
-      return { attempted: 0, sent: 0, skipped: 'preference' };
+      return { ...emptyPushResult(), skipped: 'preference' };
     }
     const tokens = await tokensForOwner('client', customerId);
     if (tokens.length === 0) {
       console.log('[fcm] aucun jeton client pour', customerId);
     }
-    return await sendToTokens(tokens, { title, body, data });
+    return await sendToTokens(tokens, { title, body, data }, {
+      context: `client:${customerId}`, ...options,
+    });
   } catch (err) {
-    console.error('[fcm] notifyCustomer :', err.message);
-    return { attempted: 0, sent: 0 };
+    console.error('[fcm] notifyCustomer :', redactForLog(err.message));
+    return pushFailureResult();
   }
 }
 
-export async function notifyCourier(courierId, { title, body, data }) {
+export async function notifyCourier(courierId, { title, body, data }, options = {}) {
   try {
     const tokens = await tokensForOwner('courier', courierId);
     if (tokens.length === 0) {
       console.log('[fcm] aucun jeton livreur pour', courierId);
     }
-    return await sendToTokens(tokens, { title, body, data });
+    return await sendToTokens(tokens, { title, body, data }, {
+      context: `courier:${courierId}`, ...options,
+    });
   } catch (err) {
-    console.error('[fcm] notifyCourier :', err.message);
-    return { attempted: 0, sent: 0 };
+    console.error('[fcm] notifyCourier :', redactForLog(err.message));
+    return pushFailureResult();
   }
 }
 
-export async function notifyMerchant(merchantId, { title, body, data }) {
+export async function notifyMerchant(merchantId, { title, body, data }, options = {}) {
   try {
     const tokens = await tokensForOwner('merchant', merchantId);
     if (tokens.length === 0) {
       console.log('[fcm] aucun jeton commerce pour', merchantId);
     }
-    return await sendToTokens(tokens, { title, body, data });
+    return await sendToTokens(tokens, { title, body, data }, {
+      context: `merchant:${merchantId}`, ...options,
+    });
   } catch (err) {
-    console.error('[fcm] notifyMerchant :', err.message);
-    return { attempted: 0, sent: 0 };
+    console.error('[fcm] notifyMerchant :', redactForLog(err.message));
+    return pushFailureResult();
   }
 }
 
-export async function notifyAdmins({ title, body, data }) {
+export async function notifyAdmins({ title, body, data }, options = {}) {
   try {
     const tokens = await tokensForAdmins();
     if (tokens.length === 0) {
       console.log('[fcm] aucun jeton admin enregistré');
     }
-    return await sendToTokens(tokens, { title, body, data });
+    return await sendToTokens(tokens, { title, body, data }, {
+      context: 'admin', ...options,
+    });
   } catch (err) {
-    console.error('[fcm] notifyAdmins :', err.message);
-    return { attempted: 0, sent: 0 };
+    console.error('[fcm] notifyAdmins :', redactForLog(err.message));
+    return pushFailureResult();
   }
 }
 
@@ -562,7 +695,7 @@ export function dropoffAdminBody(order) {
 /// Nouvelle commande → tous les jetons admin ET, pour une commande
 /// de commerce, le commerce concerné (audit : avant, le commerce
 /// n'avait ni jeton possible ni notification).
-export async function notifyNewOrder(order) {
+export async function notifyNewOrder(order, options = {}) {
   const adminResult = await notifyAdmins({
     title: 'Nouvelle commande',
     body: newOrderBody(order),
@@ -571,7 +704,7 @@ export async function notifyNewOrder(order) {
       order_id: String(order.id),
       role: 'admin',
     },
-  });
+  }, options);
   if (order.merchant_id == null) return adminResult;
   const merchantResult = await notifyMerchant(order.merchant_id, {
     title: 'Nouvelle commande',
@@ -581,17 +714,14 @@ export async function notifyNewOrder(order) {
       order_id: String(order.id),
       role: 'merchant',
     },
-  });
-  return {
-    attempted: adminResult.attempted + merchantResult.attempted,
-    sent: adminResult.sent + merchantResult.sent,
-  };
+  }, options);
+  return mergePushResults(adminResult, merchantResult);
 }
 
 /// Demande de livreur d'un commerce (v29) → tous les livreurs
 /// approuvés + l'admin. Le premier qui accepte dans l'app est
 /// assigné ; les autres voient la demande fermée.
-export async function notifyCourierRequest(order) {
+export async function notifyCourierRequest(order, options = {}) {
   const merchant = order.merchant_name
     ? ` chez ${order.merchant_name}`
     : '';
@@ -599,67 +729,53 @@ export async function notifyCourierRequest(order) {
     `Un commerce demande un livreur${merchant} ` +
     `pour la commande${deliveryCodeLabel(order)}. ` +
     `Ouvrez Soukly pour accepter.`;
-  const results = { attempted: 0, sent: 0 };
-  const add = (r) => {
-    results.attempted += r.attempted;
-    results.sent += r.sent;
-  };
+  const results = emptyPushResult();
   try {
     const tokens = await tokensForApprovedCouriers();
-    add(
-      await sendToTokens(tokens, {
-        title: 'Demande de livreur',
-        body,
-        data: { type: 'courier_request', order_id: String(order.id), role: 'courier' },
-      }),
-    );
-  } catch (err) {
-    console.error('[fcm] notifyCourierRequest livreurs :', err.message);
-  }
-  add(
-    await notifyAdmins({
+    mergePushResults(results, await sendToTokens(tokens, {
       title: 'Demande de livreur',
       body,
-      data: { type: 'courier_request', order_id: String(order.id), role: 'admin' },
-    }),
-  );
+      data: { type: 'courier_request', order_id: String(order.id), role: 'courier' },
+    }, options));
+  } catch (err) {
+    console.error(
+      '[fcm] notifyCourierRequest livreurs :', redactForLog(err.message));
+    mergePushResults(results, pushFailureResult());
+  }
+  mergePushResults(results, await notifyAdmins({
+    title: 'Demande de livreur',
+    body,
+    data: { type: 'courier_request', order_id: String(order.id), role: 'admin' },
+  }, options));
   return results;
 }
 
 /// Demande acceptée → le commerce (avec le nom du livreur) et
 /// l'admin. Ne lève jamais.
-export async function notifyCourierRequestAccepted(order, courierName) {
+export async function notifyCourierRequestAccepted(order, courierName, options = {}) {
   const who = courierName ? ` par ${courierName}` : '';
   const body =
     `Votre demande de livreur pour la commande` +
     `${deliveryCodeLabel(order)} a été acceptée${who}.`;
-  const results = { attempted: 0, sent: 0 };
-  const add = (r) => {
-    results.attempted += r.attempted;
-    results.sent += r.sent;
-  };
+  const results = emptyPushResult();
   if (order.merchant_id != null) {
-    add(
-      await notifyMerchant(order.merchant_id, {
-        title: 'Livreur assigné',
-        body,
-        data: { type: 'order', order_id: String(order.id), role: 'merchant' },
-      }),
-    );
-  }
-  add(
-    await notifyAdmins({
+    mergePushResults(results, await notifyMerchant(order.merchant_id, {
       title: 'Livreur assigné',
       body,
-      data: { type: 'order', order_id: String(order.id), role: 'admin' },
-    }),
-  );
+      data: { type: 'order', order_id: String(order.id), role: 'merchant' },
+    }, options));
+  }
+  mergePushResults(results, await notifyAdmins({
+    title: 'Livreur assigné',
+    body,
+    data: { type: 'order', order_id: String(order.id), role: 'admin' },
+  }, options));
   return results;
 }
 
 /// Commande assignée → le livreur.
-export async function notifyCourierAssigned(order) {
-  if (order.courier_id == null) return { attempted: 0, sent: 0 };
+export async function notifyCourierAssigned(order, options = {}) {
+  if (order.courier_id == null) return emptyPushResult();
   return notifyCourier(order.courier_id, {
     title: 'Nouvelle livraison',
     body: courierAssignedBody(order),
@@ -668,7 +784,7 @@ export async function notifyCourierAssigned(order) {
       order_id: String(order.id),
       role: 'courier',
     },
-  });
+  }, options);
 }
 
 const STATUS_MESSAGES = {
@@ -696,17 +812,17 @@ const STATUS_MESSAGES = {
 
 /// Changement de statut → le client (en préparation, prête, en
 /// livraison, terminée, annulée).
-export async function notifyOrderStatusChange(order, status) {
+export async function notifyOrderStatusChange(order, status, options = {}) {
   const msg = STATUS_MESSAGES[status];
-  if (!msg) return { attempted: 0, sent: 0 };
-  const results = { attempted: 0, sent: 0 };
-  const add = (r) => { results.attempted += r.attempted; results.sent += r.sent; };
+  if (!msg) return emptyPushResult();
+  const results = emptyPushResult();
+  const add = (r) => mergePushResults(results, r);
   if (order.customer_id != null) {
     add(await notifyCustomer(order.customer_id, {
       title: msg.title,
       body: orderStatusBody(status, order),
       data: { type: 'order', order_id: String(order.id), role: 'client' },
-    }));
+    }, options));
   }
   // Départ et fin de livraison : prévenir aussi le commerce
   // (v29, demande Riad 2026-12-28 : le commerce doit savoir quand
@@ -722,7 +838,7 @@ export async function notifyOrderStatusChange(order, status) {
           : 'Commande livrée',
       body: merchantDeliveryBody(status, order),
       data: { type: 'order', order_id: String(order.id), role: 'merchant' },
-    }));
+    }, options));
   }
   // Annulation : prévenir aussi le commerce et le livreur assigné
   // (demande Riad 2026-12-27, notifications commerce/client/livreur).
@@ -732,17 +848,17 @@ export async function notifyOrderStatusChange(order, status) {
       body: `La commande${deliveryCodeLabel(order)} a été annulée.`,
       data: { type: 'order', order_id: String(order.id), role },
     });
-    if (order.merchant_id != null) add(await notifyMerchant(order.merchant_id, payload('merchant')));
-    if (order.courier_id != null) add(await notifyCourier(order.courier_id, payload('courier')));
+    if (order.merchant_id != null) add(await notifyMerchant(order.merchant_id, payload('merchant'), options));
+    if (order.courier_id != null) add(await notifyCourier(order.courier_id, payload('courier'), options));
   }
   return results;
 }
 
 /// Décision admin sur un compte professionnel → commerce ou livreur
 /// (approuvé / refusé). Ne lève jamais.
-export async function notifyAccountDecision(role, accountId, status) {
+export async function notifyAccountDecision(role, accountId, status, options = {}) {
   if (accountId == null || !['approuve', 'refuse'].includes(status)) {
-    return { attempted: 0, sent: 0 };
+    return emptyPushResult();
   }
   const approved = status === 'approuve';
   const payload = {
@@ -755,17 +871,17 @@ export async function notifyAccountDecision(role, accountId, status) {
     data: { type: 'account', role },
   };
   return role === 'merchant'
-    ? notifyMerchant(accountId, payload)
-    : notifyCourier(accountId, payload);
+    ? notifyMerchant(accountId, payload, options)
+    : notifyCourier(accountId, payload, options);
 }
 
 /// Photo de dépôt → le client, l'admin ET le commerce (le livreur
 /// a déposé la commande devant la porte, la photo est la preuve ;
 /// pour le commerce c'est la fin de livraison, v29).
-export async function notifyDropoff(order) {
-  const results = { attempted: 0, sent: 0 };
+export async function notifyDropoff(order, options = {}) {
+  const results = emptyPushResult();
   if (order.customer_id != null) {
-    const r = await notifyCustomer(order.customer_id, {
+    mergePushResults(results, await notifyCustomer(order.customer_id, {
       title: 'Commande déposée',
       body: dropoffClientBody(order),
       data: {
@@ -773,11 +889,9 @@ export async function notifyDropoff(order) {
         order_id: String(order.id),
         role: 'client',
       },
-    });
-    results.attempted += r.attempted;
-    results.sent += r.sent;
+    }, options));
   }
-  const a = await notifyAdmins({
+  mergePushResults(results, await notifyAdmins({
     title: 'Dépôt avec photo',
     body: dropoffAdminBody(order),
     data: {
@@ -785,11 +899,9 @@ export async function notifyDropoff(order) {
       order_id: String(order.id),
       role: 'admin',
     },
-  });
-  results.attempted += a.attempted;
-  results.sent += a.sent;
+  }, options));
   if (order.merchant_id != null) {
-    const m = await notifyMerchant(order.merchant_id, {
+    mergePushResults(results, await notifyMerchant(order.merchant_id, {
       title: 'Commande livrée',
       body: merchantDeliveryBody('terminee', order),
       data: {
@@ -797,9 +909,7 @@ export async function notifyDropoff(order) {
         order_id: String(order.id),
         role: 'merchant',
       },
-    });
-    results.attempted += m.attempted;
-    results.sent += m.sent;
+    }, options));
   }
   return results;
 }
@@ -823,7 +933,7 @@ export function messageNotificationBody(body) {
 /// client va au livreur assigné (s'il y en a un — sinon personne à
 /// prévenir). `data.type` = 'message' : au tap, l'appli ouvre la
 /// conversation de la commande. Ne lève jamais.
-export async function notifyOrderMessage(order, from, body) {
+export async function notifyOrderMessage(order, from, body, options = {}) {
   const data = {
     type: 'message',
     order_id: String(order.id),
@@ -836,11 +946,11 @@ export async function notifyOrderMessage(order, from, body) {
     category: 'message',
   };
   if (from === 'courier') {
-    if (order.customer_id == null) return { attempted: 0, sent: 0 };
-    return notifyCustomer(order.customer_id, payload);
+    if (order.customer_id == null) return emptyPushResult();
+    return notifyCustomer(order.customer_id, payload, options);
   }
-  if (order.courier_id == null) return { attempted: 0, sent: 0 };
-  return notifyCourier(order.courier_id, payload);
+  if (order.courier_id == null) return emptyPushResult();
+  return notifyCourier(order.courier_id, payload, options);
 }
 
 // ---------------------------------------------------------------------------
