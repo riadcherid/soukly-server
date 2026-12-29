@@ -183,16 +183,129 @@ export function computeCommissionCents(itemsTotalCents, commissionPct) {
 export const MERCHANT_ORDER_TRANSITIONS = {
   recue: ['en_preparation', 'annulee'],
   en_preparation: ['prete', 'annulee'],
+  // B02 : cueillette terminée par le commerce (remise au client
+  // sur place), seulement depuis « prete » et seulement en mode
+  // cueillette (contrôlé dans validateMerchantOrderTransition).
+  prete: ['terminee'],
 };
+
+// --- B02 : machine à états commune des commandes ---
+// recue → en_preparation → prete → en_livraison → terminee ;
+// cueillette : prete → terminee (commerce ou admin) ; annulation
+// depuis tout état non clos (admin ; commerce recue/en_preparation).
+// « terminee » et « annulee » sont CLOSES : figées, toute mutation
+// répond 409 order_closed (rectification = événement distinct,
+// ex. encaissement journalisé, jamais une réouverture).
+// Chaque transition est appliquée en SQL conditionnel sur le
+// statut (et l'assignation/propriétaire) lu : deux actions
+// concurrentes, une gagne, l'autre reçoit 409.
+export const CLOSED_ORDER_STATUSES = ['terminee', 'annulee'];
+export const ORDER_TRANSITIONS = {
+  recue: ['en_preparation', 'annulee', 'terminee'],
+  en_preparation: ['prete', 'en_livraison', 'annulee', 'terminee'],
+  prete: ['en_livraison', 'terminee', 'annulee'],
+  en_livraison: ['terminee', 'annulee'],
+  terminee: [],
+  annulee: [],
+};
+export function isClosedOrderStatus(status) {
+  return CLOSED_ORDER_STATUSES.includes(status);
+}
+export function canTransitionOrder(fromStatus, toStatus) {
+  return (ORDER_TRANSITIONS[fromStatus] || []).includes(toStatus);
+}
+
+/// Erreur métier codée (statut HTTP + code) levée dans une
+/// transaction : le rollback est automatique, la route la traduit.
+export function orderError(status, error) {
+  return Object.assign(new Error(error), { status, code: error });
+}
+
+/// Journal d'événements append-only (B02). Acteur par rôle/id,
+/// metadata sans donnée personnelle (montants, ids de ligne).
+export async function recordOrderEvent(db, {
+  orderId, eventType, fromStatus = null, toStatus = null,
+  actorType = null, actorId = null, metadata = {},
+}) {
+  await db.run(
+    `INSERT INTO order_events
+       (order_id, event_type, from_status, to_status, actor_type,
+        actor_id, metadata, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)`,
+    orderId, eventType, fromStatus, toStatus, actorType, actorId,
+    JSON.stringify(metadata), new Date().toISOString(),
+  );
+}
+
+/// Validation d'un encaissement déclaré à la remise (B02) :
+/// absent = aucun encaissement prouvé (payment_status reste
+/// 'pending', jamais « payé ») ; présent = entier >= 0 borné.
+export function validateAmountCollected(body) {
+  const raw = body?.amount_collected_cents;
+  if (raw == null || raw === '') return { amount_collected_cents: null };
+  if (typeof raw === 'boolean' || !Number.isInteger(Number(raw)) ||
+      Number(raw) < 0 || Number(raw) > 10000000) {
+    return { error: 'amount_collected_invalid' };
+  }
+  return { amount_collected_cents: Number(raw) };
+}
+
+/// Statut de paiement dérivé du cumul encaissé vs total dû.
+export function paymentStatusFor(collectedCents, dueCents) {
+  const collected = Math.max(0, Math.floor(Number(collectedCents) || 0));
+  const due = Math.max(0, Math.floor(Number(dueCents) || 0));
+  if (collected <= 0) return 'pending';
+  if (collected < due) return 'partial';
+  return 'collected';
+}
+
+/// Enregistre un encaissement dans la transaction courante :
+/// cumul sur la commande + événement de caisse append-only.
+/// `amountCents` est le montant de CET encaissement (incrément).
+/// Renvoie le nouveau payment_status. Aucune donnée de carte.
+export async function recordCollection(db, order, {
+  amountCents, collectedBy, paymentMethod = null,
+}) {
+  const now = new Date().toISOString();
+  const due = order.final_total_cents ?? order.total_cents ?? 0;
+  const previousStatus = order.payment_status || 'pending';
+  const cumulative = (order.amount_collected_cents || 0) + amountCents;
+  const newStatus = paymentStatusFor(cumulative, due);
+  await db.run(
+    `UPDATE orders SET amount_collected_cents = $1,
+       payment_status = $2, collected_at = $3, collected_by = $4,
+       updated_at = $3
+     WHERE id = $5`,
+    cumulative, newStatus, now, collectedBy, order.id,
+  );
+  await db.run(
+    `INSERT INTO order_payment_events
+       (order_id, event_type, amount_cents, payment_method,
+        collected_by, previous_payment_status, new_payment_status,
+        settlement_status, metadata, created_at)
+     VALUES ($1, 'collection', $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`,
+    order.id, amountCents,
+    paymentMethod || order.payment_method || null, collectedBy,
+    previousStatus, newStatus, order.settlement_status || 'pending',
+    JSON.stringify({ cumulative_collected_cents: cumulative, due_cents: due }),
+    now,
+  );
+  return newStatus;
+}
 
 /// Validation pure d'une transition commerce. Renvoie { ok: true,
 /// refusal_reason } ou { error } : status_invalid (cible hors du
 /// vocabulaire commerce), transition_invalid (saut non permis
 /// depuis le statut actuel), refusal_reason_required.
-export function validateMerchantOrderTransition(currentStatus, body) {
+export function validateMerchantOrderTransition(currentStatus, body, order = null) {
   const target = String(body?.status || '').trim();
-  if (!['en_preparation', 'prete', 'annulee'].includes(target)) {
+  if (!['en_preparation', 'prete', 'annulee', 'terminee'].includes(target)) {
     return { error: 'status_invalid' };
+  }
+  // B02 : le commerce ne termine que SA cueillette prête, jamais
+  // une livraison (le livreur confirme la remise).
+  if (target === 'terminee' && order && order.mode !== 'cueillette') {
+    return { error: 'transition_invalid' };
   }
   const allowed = MERCHANT_ORDER_TRANSITIONS[currentStatus] || [];
   if (!allowed.includes(target)) return { error: 'transition_invalid' };
@@ -266,6 +379,7 @@ function publicItem(row) {
     status: row.status,
     collected_weight_grams: row.collected_weight_grams,
     replacement_product_id: row.replacement_product_id,
+    replacement_product_name: row.replacement_product_name ?? null,
   };
 }
 
@@ -298,6 +412,13 @@ function publicOrder(
       : undefined,
     commission_cents: includeCommission ? (row.commission_cents ?? null) : undefined,
     payment_method: row.payment_method ?? 'cash',
+    // B02 : moyen choisi ≠ payé. payment_status ne devient
+    // 'collected' que sur encaissement enregistré et journalisé.
+    payment_status: row.payment_status ?? 'pending',
+    amount_collected_cents: row.amount_collected_cents ?? 0,
+    collected_at: row.collected_at ?? null,
+    collected_by: includeCommission ? (row.collected_by ?? null) : undefined,
+    settlement_status: row.settlement_status ?? 'pending',
     refusal_reason: row.refusal_reason ?? null,
     accepted_at: row.accepted_at ?? null,
     delivery_distance_km:
@@ -345,6 +466,7 @@ function publicOrder(
     courier_id: row.courier_id ?? null,
     courier_name: row.courier_name ?? null,
     courier_requested_at: row.courier_requested_at ?? null,
+    picked_up_at: row.picked_up_at ?? null,
     estimated_delivery_at: row.estimated_delivery_at ?? null,
     delivery_deadline_at: row.delivery_deadline_at ?? null,
     pickup_address: row.pickup_address ?? null,
@@ -472,9 +594,25 @@ export function computeOrderDeposit(items) {
 // (ligne à 0) fait tomber sa taxe. La consigne est recalculée de la
 // même façon (articles reçus seulement, remplacements inclus).
 async function recomputeTotals(db, order) {
+  // B02 : une commande close est figée — aucun recalcul, même
+  // appelé par erreur depuis une autre route.
+  if (isClosedOrderStatus(order.status)) {
+    throw orderError(409, 'order_closed');
+  }
+  // B02 : recalcul depuis les SNAPSHOTS de ligne (catégorie,
+  // règles fiscales, consigne figées à la commande / au
+  // remplacement), jamais le catalogue courant. Repli catalogue
+  // seulement si un snapshot ancien est encore NULL. LEFT JOIN :
+  // la ligne manuelle (product_id NULL) est incluse au total.
   const items = await db.all(
-    `SELECT oi.*, p.category_key, p.sold_by_weight, p.prepared, p.tax_exempt, p.deposit_cents,
-            rp.deposit_cents AS replacement_deposit_cents
+    `SELECT oi.*,
+            COALESCE(oi.snapshot_category_key, p.category_key) AS category_key,
+            COALESCE(oi.snapshot_sold_by_weight, p.sold_by_weight) AS sold_by_weight,
+            COALESCE(oi.snapshot_prepared, p.prepared) AS prepared,
+            COALESCE(oi.snapshot_tax_exempt, p.tax_exempt) AS tax_exempt,
+            COALESCE(oi.snapshot_deposit_cents, p.deposit_cents) AS deposit_cents,
+            COALESCE(oi.replacement_snapshot_deposit_cents, rp.deposit_cents)
+              AS replacement_deposit_cents
      FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id
      LEFT JOIN products rp ON rp.id = oi.replacement_product_id
      WHERE oi.order_id = $1`,
@@ -491,7 +629,7 @@ async function recomputeTotals(db, order) {
     await db.run(
       `UPDATE orders SET total_cents = $1, final_total_cents = $2,
          tps_cents = 0, tvq_cents = 0, deposit_cents = 0, updated_at = $3
-       WHERE id = $4`,
+       WHERE id = $4 AND status NOT IN ('terminee', 'annulee')`,
       itemsTotal, allFinalManual ? itemsTotal : null,
       new Date().toISOString(), order.id,
     );
@@ -516,7 +654,26 @@ async function recomputeTotals(db, order) {
       ? JSON.parse(order.finance_snapshot) : order.finance_snapshot)
     : null;
   let adjusted = null;
-  if (snap && itemsTotal > 0 && snap.params) {
+  if (snap && itemsTotal === 0 && snap.params) {
+    // Tout est manquant : commission et service tombent à 0
+    // (computePricing refuse un sous-total nul, c'est un panier
+    // vide à la création — ici c'est un résultat de collecte).
+    // Livraison/pourboire/complément figés inchangés.
+    adjusted = {
+      service_fee_cents: 0,
+      delivery_fee_cents: snap.delivery_fee_cents,
+      commission_cents: 0,
+      merchant_net_cents: 0,
+      platform_gross_cents: 0,
+      courier_guaranteed_cents: snap.courier_guaranteed_cents,
+      customer_pre_tax_cents: snap.delivery_fee_cents + snap.tip_cents,
+    };
+    serviceFee = 0;
+    deliveryFee = snap.delivery_fee_cents;
+    commissionCents = snap.commission_bps == null ? null : 0;
+    merchantNet = 0;
+    platformGross = 0;
+  } else if (snap && snap.params) {
     adjusted = computePricing({
       subtotalProductsCents: itemsTotal,
       distanceMeters: snap.distance_meters,
@@ -542,6 +699,12 @@ async function recomputeTotals(db, order) {
     merchantNet = snap.commission_bps == null
       ? itemsTotal : adjusted.merchant_net_cents;
     platformGross = adjusted.platform_gross_cents;
+  }
+  if (!snap && order.commission_pct != null) {
+    // Ancienne commande sans snapshot financier : commission
+    // recalculée sur le sous-total final au pourcentage figé.
+    commissionCents = computeCommissionCents(itemsTotal, order.commission_pct);
+    merchantNet = itemsTotal - commissionCents;
   }
   const taxes = computeOrderTaxes(
     items.map((it) => ({
@@ -578,7 +741,10 @@ async function recomputeTotals(db, order) {
       courier: adjusted.courier_guaranteed_cents - prev.courier,
     };
     if (Object.values(deltas).some((d) => d !== 0)) {
-      const adjKey = `order:${order.id}:adjust:${itemsTotal}:${total}:${serviceFee}:${commissionCents}`;
+      // Clé unique par événement : manquant → réintégration →
+      // manquant repasse par les mêmes montants, chaque écart
+      // doit être journalisé (pas absorbé par l'idempotence).
+      const adjKey = `order:${order.id}:adjust:${crypto.randomUUID()}`;
       await writeLedgerGroup(db, {
         eventGroup: adjKey,
         orderId: order.id,
@@ -619,13 +785,17 @@ async function recomputeTotals(db, order) {
        service_fee_cents = $8, commission_cents = $9,
        subtotal_products_cents = $10, merchant_net_cents = $11,
        platform_gross_cents = $12,
-       finance_snapshot = COALESCE($13::jsonb, finance_snapshot)
-     WHERE id = $7`,
+       finance_snapshot = COALESCE($13::jsonb, finance_snapshot),
+       delivery_fee_cents = $14, courier_guaranteed_cents = $15
+     WHERE id = $7 AND status NOT IN ('terminee', 'annulee')`,
     total, allFinal ? total : null, taxes.tps_cents, taxes.tvq_cents, deposit,
     new Date().toISOString(), order.id, serviceFee, commissionCents,
     snap ? itemsTotal : order.subtotal_products_cents ?? null,
     merchantNet, platformGross,
     snap ? JSON.stringify(snap) : null,
+    deliveryFee,
+    adjusted ? adjusted.courier_guaranteed_cents
+      : order.courier_guaranteed_cents ?? null,
   );
   return { total, final_total_cents: allFinal ? total : null };
 }
@@ -651,11 +821,13 @@ async function advanceCollectionStatus(db, orderId, currentStatus) {
   const next = allFinal ? 'prete' : 'en_preparation';
   if (next === currentStatus) return currentStatus;
   const now = new Date().toISOString();
-  await db.run(
+  const advanced = await db.run(
     `UPDATE orders SET status = $1, updated_at = $2,
-       accepted_at = COALESCE(accepted_at, $2) WHERE id = $3`,
-    next, now, orderId,
+       accepted_at = COALESCE(accepted_at, $2)
+     WHERE id = $3 AND status = $4 RETURNING id`,
+    next, now, orderId, currentStatus,
   );
+  if (advanced.rows.length === 0) throw orderError(409, 'transition_invalid');
   return next;
 }
 
@@ -1107,10 +1279,16 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, async (req, r
       await db.run(
         `INSERT INTO order_items
            (order_id, product_id, product_name, quantity, weight_grams,
-            unit_price_cents, line_total_cents, status, purchase_price_cents)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'a_collecter', $8)`,
+            unit_price_cents, line_total_cents, status, purchase_price_cents,
+            snapshot_category_key, snapshot_sold_by_weight,
+            snapshot_prepared, snapshot_tax_exempt,
+            snapshot_deposit_cents, original_line_total_cents)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'a_collecter', $8,
+                 $9, $10, $11, $12, $13, $7)`,
         created.id, l.product_id, l.product_name, l.quantity, l.weight_grams,
         l.unit_price_cents, l.line_total_cents, l.purchasePriceCents,
+        l.categoryKey, l.soldByWeight, l.prepared, l.taxExempt,
+        l.depositCents,
       );
     }
       await writeLedgerGroup(db, {
@@ -1240,13 +1418,18 @@ ordersRouter.get('/merchants/me/orders', requireMerchant, requireMerchantBusines
 });
 
 // PATCH /api/merchants/me/orders/:id/status — accepter / refuser /
-// prête / annuler SA commande. Corps : { status, refusal_reason? }.
-// Transitions permises : recue → en_preparation (acceptée,
-// accepted_at posé), recue → annulee (refus, motif requis),
-// en_preparation → prete, en_preparation → annulee (motif requis).
-// Cible hors vocabulaire commerce = 400 status_invalid, saut non
-// permis = 409 transition_invalid, motif manquant = 400
-// refusal_reason_required. Le client est notifié (push existant).
+// prête / annuler SA commande, et terminer SA cueillette prête
+// (B02, remise sur place). Corps : { status, refusal_reason?,
+// amount_collected_cents? } — l'encaissement déclaré à la remise
+// cueillette est journalisé ; absent, la commande terminée reste
+// payment_status 'pending' (jamais « payée » sans preuve).
+// Transitions : recue → en_preparation, recue → annulee (motif),
+// en_preparation → prete, en_preparation → annulee (motif),
+// prete → terminee (cueillette seulement). Mise à jour
+// conditionnelle au statut + propriétaire lus, dans une
+// transaction avec l'événement et l'encaissement éventuel :
+// deux actions concurrentes, une gagne, l'autre 409. Commande
+// close = 409 order_closed. Le client est notifié.
 ordersRouter.patch(
   '/merchants/me/orders/:id/status',
   requireMerchant,
@@ -1264,35 +1447,77 @@ ordersRouter.patch(
     if (!order) {
       return res.status(404).json({ ok: false, error: 'order_not_found' });
     }
-    const check = validateMerchantOrderTransition(order.status, req.body);
+    if (isClosedOrderStatus(order.status)) {
+      return res.status(409).json({ ok: false, error: 'order_closed' });
+    }
+    const check = validateMerchantOrderTransition(order.status, req.body, order);
     if (check.error) {
       const statusCode = check.error === 'transition_invalid' ? 409 : 400;
       return res.status(statusCode).json({ ok: false, error: check.error });
     }
+    const collected = validateAmountCollected(req.body);
+    if (collected.error) {
+      return res.status(400).json({ ok: false, error: collected.error });
+    }
+    if (collected.amount_collected_cents != null &&
+        check.status !== 'terminee') {
+      return res.status(400).json({ ok: false, error: 'amount_collected_invalid' });
+    }
     const now = new Date().toISOString();
-    // Mise à jour conditionnelle au statut lu : si la commande a
-    // bougé entre-temps (admin, livreur, double tap), 409 plutôt
-    // qu'écraser un statut plus avancé.
-    const result = await run(
-      `UPDATE orders
-       SET status = $1, refusal_reason = $2,
-           accepted_at = CASE WHEN $1 = 'en_preparation'
-                              THEN COALESCE(accepted_at, $3)
-                              ELSE accepted_at END,
-           updated_at = $3
-       WHERE id = $4 AND merchant_id = $5 AND status = $6
-       RETURNING *`,
-      check.status,
-      check.refusal_reason,
-      now,
-      id,
-      req.merchant.id,
-      order.status,
-    );
-    if (result.rows.length === 0) {
-      return res.status(409).json({ ok: false, error: 'transition_invalid' });
+    try {
+      await transaction(async (db) => {
+        const result = await db.run(
+          `UPDATE orders
+           SET status = $1, refusal_reason = $2,
+               accepted_at = CASE WHEN $1 = 'en_preparation'
+                                  THEN COALESCE(accepted_at, $3)
+                                  ELSE accepted_at END,
+               final_total_cents = CASE WHEN $1 = 'terminee'
+                                  THEN COALESCE(final_total_cents, total_cents)
+                                  ELSE final_total_cents END,
+               payment_status = CASE WHEN $1 = 'annulee'
+                                       AND amount_collected_cents = 0
+                                  THEN 'not_required' ELSE payment_status END,
+               settlement_status = CASE WHEN $1 = 'annulee'
+                                       AND amount_collected_cents = 0
+                                  THEN 'not_required' ELSE settlement_status END,
+               updated_at = $3
+           WHERE id = $4 AND merchant_id = $5 AND status = $6
+           RETURNING *`,
+          check.status,
+          check.refusal_reason,
+          now,
+          id,
+          req.merchant.id,
+          order.status,
+        );
+        if (result.rows.length === 0) {
+          throw orderError(409, 'transition_invalid');
+        }
+        const updated = result.rows[0];
+        if (collected.amount_collected_cents != null &&
+            collected.amount_collected_cents > 0) {
+          await recordCollection(db, updated, {
+            amountCents: collected.amount_collected_cents,
+            collectedBy: `merchant:${req.merchant.id}`,
+          });
+        }
+        await recordOrderEvent(db, {
+          orderId: id, eventType: 'status_transition',
+          fromStatus: order.status, toStatus: check.status,
+          actorType: 'merchant', actorId: req.merchant.id,
+        });
+      });
+    } catch (err) {
+      if (err.code === 'transition_invalid') {
+        return res.status(409).json({ ok: false, error: err.code });
+      }
+      throw err;
     }
     const full = await loadOrderWithItems(id, { includeCommission: true });
+    if (check.status === 'terminee' && !order.receipt_email_sent_at) {
+      sendOrderReceipt(id).catch((err) => console.error('[receipt]', err.message));
+    }
     notifyOrderStatusChange(full, check.status).catch((err) =>
       console.error('[fcm] notifyOrderStatusChange :', err.message),
     );
@@ -1652,8 +1877,9 @@ ordersRouter.post(
       await db.run(
         `INSERT INTO order_items
            (order_id, product_id, product_name, quantity,
-            unit_price_cents, line_total_cents, status)
-         VALUES ($1, NULL, $2, 1, $3, $3, 'a_collecter')`,
+            unit_price_cents, line_total_cents, status,
+            snapshot_deposit_cents, original_line_total_cents)
+         VALUES ($1, NULL, $2, 1, $3, $3, 'a_collecter', 0, $3)`,
         order.id,
         fields.package_details.slice(0, 200),
         fields.amount_cents,
@@ -1770,6 +1996,7 @@ export function publicTracking(row) {
     estimated_delivery_at: row.estimated_delivery_at ?? null,
     amount_cents: row.total_cents ?? null,
     payment_method: row.payment_method ?? null,
+    payment_status: row.payment_status ?? 'pending',
     delivery_fee_cents: row.delivery_fee_cents ?? null,
   };
 }
@@ -1782,7 +2009,7 @@ ordersRouter.get('/track/:token', rateLimit({ max: 120 }), async (req, res) => {
     return res.status(404).json({ ok: false, error: 'tracking_not_found' });
   }
   const row = await get(
-    `SELECT o.status, o.total_cents, o.payment_method,
+    `SELECT o.status, o.total_cents, o.payment_method, o.payment_status,
             o.tracking_expires_at, o.updated_at, o.estimated_delivery_at,
             o.delivery_fee_cents, m.name AS merchant_name,
             cr.name AS courier_name,
@@ -2002,11 +2229,14 @@ ordersRouter.get('/orders', requireAdmin, async (req, res) => {
 
 // PATCH /api/orders/{id}/status — changement de statut manuel
 // (admin). Limité à « terminee » et « annulee » : les statuts de
-// collecte (« en_preparation », « prete ») changent tout seuls quand
-// un article est pesé ou marqué (v0.7.2), « en_livraison » vient du
-// livreur qui démarre sa livraison. « terminee » sert surtout aux
-// cueillettes (remise du sac au client, sans livreur) ; « annulee »
-// annule une commande non fermée.
+// collecte changent pendant la préparation, « en_livraison »
+// vient du livreur. B02 : commande close = 409 order_closed
+// (figée, jamais rouverte ni re-terminée) ; transition
+// conditionnelle au statut lu dans une transaction avec
+// l'événement — concurrente d'un départ livreur ou d'une
+// collecte, une seule gagne, l'autre 409. Encaissement déclaré
+// à la clôture journalisé (amount_collected_cents) ; absent,
+// payment_status reste 'pending'.
 const MANUAL_ORDER_STATUSES = ['terminee', 'annulee'];
 ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
@@ -2014,42 +2244,165 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
   if (!MANUAL_ORDER_STATUSES.includes(status)) {
     return res.status(400).json({ ok: false, error: 'status_invalid', allowed: MANUAL_ORDER_STATUSES });
   }
+  const collected = validateAmountCollected(req.body);
+  if (collected.error || (collected.amount_collected_cents != null && status !== 'terminee')) {
+    return res.status(400).json({ ok: false, error: 'amount_collected_invalid' });
+  }
   const order = await get('SELECT * FROM orders WHERE id = $1', id);
   if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
-  const wasTerminee = order.status === 'terminee';
+  if (isClosedOrderStatus(order.status)) {
+    return res.status(409).json({ ok: false, error: 'order_closed' });
+  }
+  if (!canTransitionOrder(order.status, status)) {
+    return res.status(409).json({ ok: false, error: 'transition_invalid' });
+  }
   const now = new Date().toISOString();
-  // En terminant la commande, le total courant devient le total final
-  // s'il n'a pas déjà été fixé par la pesée.
   const finalTotal = status === 'terminee' && order.final_total_cents == null
     ? order.total_cents
     : order.final_total_cents;
-  const updated = await run(
-    `UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3
-     WHERE id = $4 AND status = $5 RETURNING id`,
-    status, finalTotal, now, id, order.status,
-  );
-  if (updated.rows.length === 0) {
-    return res.status(409).json({ ok: false, error: 'transition_invalid' });
+  try {
+    await transaction(async (db) => {
+      const updated = await db.run(
+        `UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3,
+           payment_status = CASE WHEN $1 = 'annulee'
+                                   AND amount_collected_cents = 0
+                              THEN 'not_required' ELSE payment_status END,
+           settlement_status = CASE WHEN $1 = 'annulee'
+                                   AND amount_collected_cents = 0
+                              THEN 'not_required' ELSE settlement_status END
+         WHERE id = $4 AND status = $5 RETURNING *`,
+        status, finalTotal, now, id, order.status,
+      );
+      if (updated.rows.length === 0) {
+        throw orderError(409, 'transition_invalid');
+      }
+      if (collected.amount_collected_cents > 0) {
+        await recordCollection(db, updated.rows[0], {
+          amountCents: collected.amount_collected_cents,
+          collectedBy: 'admin',
+        });
+      }
+      await recordOrderEvent(db, {
+        orderId: id, eventType: 'status_transition',
+        fromStatus: order.status, toStatus: status, actorType: 'admin',
+      });
+    });
+  } catch (err) {
+    if (err.code === 'transition_invalid') {
+      return res.status(409).json({ ok: false, error: err.code });
+    }
+    throw err;
   }
-  // Commande terminée : envoi du reçu par e-mail au client (une seule
-  // fois). Asynchrone : un échec d'envoi ne bloque pas le changement
-  // de statut, il est seulement journalisé (voir email.js).
-  if (status === 'terminee' && !wasTerminee && !order.receipt_email_sent_at) {
+  if (status === 'terminee' && !order.receipt_email_sent_at) {
     sendOrderReceipt(id).catch((err) => console.error('[receipt]', err.message));
   }
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
-  // Le client est averti quand sa commande est terminée ou annulée.
-  if (status === 'terminee' || status === 'annulee') {
-    notifyOrderStatusChange(full, status).catch((err) =>
-      console.error('[fcm] notifyOrderStatusChange :', err.message),
-    );
-  }
+  notifyOrderStatusChange(full, status).catch((err) =>
+    console.error('[fcm] notifyOrderStatusChange :', err.message),
+  );
   return res.json({ ok: true, order: full });
 });
 
-// PATCH /api/orders/{id}/assign — assigner un livreur à une commande
-// (admin). Corps : { courier_id } (null pour retirer l'assignation).
-// Refusé sur une commande terminée ou annulée.
+// POST /api/orders/{id}/payment — encaissement / règlement
+// journalisé (admin, B02). Rectification distincte : autorisée
+// après clôture SANS rouvrir la commande ni toucher aux totaux.
+// Corps : { amount_collected_cents? (incrément encaissé),
+// payment_method? cash|debit, settlement_status?
+// pending|settled|not_required|disputed }. Au moins un champ.
+// Le cumul détermine payment_status (pending/partial/collected).
+ordersRouter.post('/orders/:id/payment', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(404).json({ ok: false, error: 'order_not_found' });
+  }
+  const collected = validateAmountCollected(req.body);
+  if (collected.error) {
+    return res.status(400).json({ ok: false, error: collected.error });
+  }
+  const settlement = req.body?.settlement_status == null
+    ? null : String(req.body.settlement_status).trim();
+  if (settlement != null &&
+      !['pending', 'settled', 'not_required', 'disputed'].includes(settlement)) {
+    return res.status(400).json({ ok: false, error: 'settlement_status_invalid' });
+  }
+  let paymentMethod = null;
+  if (req.body?.payment_method != null) {
+    const check = validatePaymentMethod(req.body);
+    if (check.error) {
+      return res.status(400).json({ ok: false, error: check.error });
+    }
+    paymentMethod = check.payment_method;
+  }
+  if (collected.amount_collected_cents == null && settlement == null) {
+    return res.status(400).json({ ok: false, error: 'payment_event_required' });
+  }
+  try {
+    await transaction(async (db) => {
+      const order = await db.get(
+        'SELECT * FROM orders WHERE id = $1 FOR UPDATE', id,
+      );
+      if (!order) throw orderError(404, 'order_not_found');
+      if (collected.amount_collected_cents > 0) {
+        await recordCollection(db, order, {
+          amountCents: collected.amount_collected_cents,
+          collectedBy: 'admin', paymentMethod,
+        });
+      } else if (collected.amount_collected_cents === 0) {
+        // Écart constaté : rien encaissé, journalisé tel quel.
+        await db.run(
+          `INSERT INTO order_payment_events
+             (order_id, event_type, amount_cents, payment_method,
+              collected_by, previous_payment_status,
+              new_payment_status, settlement_status, metadata, created_at)
+           VALUES ($1, 'adjustment', 0, $2, 'admin', $3, $3, $4,
+                   $5::jsonb, $6)`,
+          id, paymentMethod || order.payment_method,
+          order.payment_status || 'pending',
+          order.settlement_status || 'pending',
+          JSON.stringify({ reason: 'nothing_collected' }),
+          new Date().toISOString(),
+        );
+      }
+      if (settlement != null) {
+        const now = new Date().toISOString();
+        await db.run(
+          `UPDATE orders SET settlement_status = $1, updated_at = $2
+           WHERE id = $3`,
+          settlement, now, id,
+        );
+        await db.run(
+          `INSERT INTO order_payment_events
+             (order_id, event_type, amount_cents, collected_by,
+              previous_payment_status, new_payment_status,
+              settlement_status, metadata, created_at)
+           VALUES ($1, 'settlement', 0, 'admin', $2, $2, $3, '{}'::jsonb, $4)`,
+          id, order.payment_status || 'pending', settlement, now,
+        );
+      }
+      await recordOrderEvent(db, {
+        orderId: id, eventType: 'payment_event', actorType: 'admin',
+        metadata: {
+          amount_collected_cents: collected.amount_collected_cents,
+          settlement_status: settlement,
+        },
+      });
+    });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ ok: false, error: err.code });
+    }
+    throw err;
+  }
+  const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
+  return res.json({ ok: true, order: full });
+});
+
+// PATCH /api/orders/{id}/assign — assigner un livreur (admin).
+// Corps : { courier_id } (null pour retirer). B02 : refusé sur
+// commande close (409 order_closed) ; mise à jour conditionnelle
+// au statut ET au livreur lus — concurrente d'une annulation,
+// d'une clôture ou d'une autre assignation, une seule gagne,
+// l'autre 409 (même livreur déjà assigné = idempotent 200).
 ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const courierId = req.body?.courier_id == null
@@ -2060,41 +2413,63 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
   }
   const order = await get('SELECT * FROM orders WHERE id = $1', id);
   if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
-  if (order.status === 'terminee' || order.status === 'annulee') {
+  if (isClosedOrderStatus(order.status)) {
     return res.status(409).json({ ok: false, error: 'order_closed' });
   }
-  if (courierId != null) {
-    const courier = await get(
-      'SELECT id, status FROM couriers WHERE id = $1',
-      courierId,
-    );
-    if (!courier) return res.status(404).json({ ok: false, error: 'courier_not_found' });
-    if (courier.status && courier.status !== 'approuve') {
-      return res.status(409).json({ ok: false, error: 'courier_not_approved' });
-    }
-    if (order.courier_id !== courierId) {
-      const active = await get(
-        `SELECT COUNT(*)::int AS n FROM orders
-          WHERE courier_id = $1 AND mode = 'livraison'
-            AND status IN ('en_preparation', 'prete', 'en_livraison')`,
-        courierId,
-      );
-      if (active.n >= 4) {
-        return res.status(409).json({ ok: false, error: 'batching_max_orders' });
-      }
-    }
+  if (order.courier_id === courierId) {
+    const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
+    return res.json({ ok: true, order: full, idempotent_replay: true });
   }
-  await transaction(async (db) => {
-    await db.run(
-      'UPDATE orders SET courier_id = $1, updated_at = $2 WHERE id = $3',
-      courierId, new Date().toISOString(), id,
-    );
-    if (courierId != null) {
-      await recordCourierAssignment(db, order, courierId);
+  try {
+    await transaction(async (db) => {
+      if (courierId != null) {
+        // Verrou livreur : sérialise le comptage des commandes
+        // actives (plafond 4) entre assignations concurrentes.
+        const courier = await db.get(
+          'SELECT id, status FROM couriers WHERE id = $1 FOR UPDATE',
+          courierId,
+        );
+        if (!courier) throw orderError(404, 'courier_not_found');
+        if (courier.status && courier.status !== 'approuve') {
+          throw orderError(409, 'courier_not_approved');
+        }
+        const active = await db.get(
+          `SELECT COUNT(*)::int AS n FROM orders
+            WHERE courier_id = $1 AND mode = 'livraison'
+              AND status IN ('en_preparation', 'prete', 'en_livraison')`,
+          courierId,
+        );
+        if (active.n >= 4) throw orderError(409, 'batching_max_orders');
+      }
+      const updated = await db.run(
+        `UPDATE orders SET courier_id = $1, updated_at = $2
+         WHERE id = $3 AND status = $4
+           AND courier_id IS NOT DISTINCT FROM $5
+           AND status NOT IN ('terminee', 'annulee')
+         RETURNING *`,
+        courierId, new Date().toISOString(), id,
+        order.status, order.courier_id ?? null,
+      );
+      if (updated.rows.length === 0) {
+        throw orderError(409, 'transition_invalid');
+      }
+      if (courierId != null) {
+        await recordCourierAssignment(db, updated.rows[0], courierId);
+      }
+      await recordOrderEvent(db, {
+        orderId: id, eventType: 'courier_assignment',
+        fromStatus: order.status, toStatus: order.status,
+        actorType: 'admin',
+        metadata: { courier_id: courierId },
+      });
+    });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ ok: false, error: err.code });
     }
-  });
+    throw err;
+  }
   const full = await loadOrderWithItems(id, { includeHandoverCode: true, includeCommission: true });
-  // Commande assignée : le livreur reçoit une notification push.
   if (courierId != null) {
     notifyCourierAssigned(full).catch((err) =>
       console.error('[fcm] notifyCourierAssigned :', err.message),
@@ -2203,6 +2578,18 @@ ordersRouter.post('/admin/orders/:id/resend-receipt', requireAdmin, async (req, 
 });
 
 // PATCH /api/orders/{id}/items/{itemId}/status — collecte (admin).
+// B02 : UNE transaction (verrou commande FOR UPDATE) : ligne,
+// total, taxes, consigne, commission (snapshot financier figé)
+// et avancement de statut ensemble ou rien. Commande close =
+// 409 order_closed. « manquant » met la ligne à 0 mais garde
+// original_line_total_cents : retour en « collecte » (réintégration)
+// restaure le montant exact d'origine. Remplacement : produit du
+// MÊME commerce seulement, snapshot du remplacement figé
+// (nom/prix/consigne), accord client enregistré s'il est fourni
+// (replacement_client_agreed) ; comportement actuel conservé :
+// le remplacement n'est pas facturé au-delà de sa consigne.
+// Ligne manuelle (product_id NULL) : hors collecte catalogue,
+// refusée ici pour ne jamais altérer le montant à encaisser.
 ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req, res) => {
   const orderId = Number(req.params.id);
   const itemId = Number(req.params.itemId);
@@ -2210,46 +2597,97 @@ ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req,
   if (!ITEM_STATUSES.includes(status) || status === 'a_collecter') {
     return res.status(400).json({ ok: false, error: 'status_invalid', allowed: ['collecte', 'manquant'] });
   }
-  const order = await get('SELECT * FROM orders WHERE id = $1', orderId);
-  if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
-  const item = await get(
-    'SELECT * FROM order_items WHERE id = $1 AND order_id = $2',
-    itemId, orderId,
-  );
-  if (!item) return res.status(404).json({ ok: false, error: 'item_not_found' });
-
-  let replacement_product_id = null;
-  if (status === 'manquant' && req.body?.replacement_product_id != null) {
-    replacement_product_id = Number(req.body.replacement_product_id);
-    const replacement = await get('SELECT * FROM products WHERE id = $1', replacement_product_id);
-    if (!replacement) {
-      return res.status(400).json({ ok: false, error: 'replacement_not_found' });
+  let newStatus = null;
+  let previousStatus = null;
+  try {
+    await transaction(async (db) => {
+      const order = await db.get(
+        'SELECT * FROM orders WHERE id = $1 FOR UPDATE', orderId,
+      );
+      if (!order) throw orderError(404, 'order_not_found');
+      if (isClosedOrderStatus(order.status)) {
+        throw orderError(409, 'order_closed');
+      }
+      previousStatus = order.status;
+      const item = await db.get(
+        'SELECT * FROM order_items WHERE id = $1 AND order_id = $2 FOR UPDATE',
+        itemId, orderId,
+      );
+      if (!item) throw orderError(404, 'item_not_found');
+      if (item.product_id == null || order.order_source === 'manual_delivery') {
+        throw orderError(409, 'manual_line_not_collectable');
+      }
+      let replacement = null;
+      if (status === 'manquant' && req.body?.replacement_product_id != null) {
+        const replacementId = Number(req.body.replacement_product_id);
+        if (!Number.isInteger(replacementId) || replacementId <= 0) {
+          throw orderError(400, 'replacement_not_found');
+        }
+        replacement = await db.get(
+          'SELECT * FROM products WHERE id = $1', replacementId,
+        );
+        if (!replacement) throw orderError(400, 'replacement_not_found');
+        if (!replacement.available || replacement.price_cents <= 0) {
+          throw orderError(400, 'replacement_unavailable');
+        }
+        if ((replacement.merchant_id ?? null) !== (order.merchant_id ?? null)) {
+          throw orderError(400, 'replacement_merchant_mismatch');
+        }
+      }
+      const agreed = typeof req.body?.replacement_client_agreed === 'boolean'
+        ? req.body.replacement_client_agreed : null;
+      if (status === 'manquant') {
+        await db.run(
+          `UPDATE order_items SET status = 'manquant',
+             replacement_product_id = $1,
+             replacement_product_name = $2,
+             replacement_unit_price_cents = $3,
+             replacement_snapshot_deposit_cents = $4,
+             replacement_client_agreed = $5,
+             line_total_cents = 0
+           WHERE id = $6 AND order_id = $7`,
+          replacement?.id ?? null, replacement?.name ?? null,
+          replacement?.price_cents ?? null,
+          replacement?.deposit_cents ?? null, agreed, itemId, orderId,
+        );
+      } else {
+        // Collecté / réintégré : montant exact restauré — poids
+        // réel pesé s'il existe, sinon montant d'origine figé.
+        const restored = item.collected_weight_grams != null
+          ? Math.round((item.collected_weight_grams * item.unit_price_cents) / 1000)
+          : (item.original_line_total_cents ?? item.line_total_cents);
+        await db.run(
+          `UPDATE order_items SET status = 'collecte',
+             replacement_product_id = NULL,
+             replacement_product_name = NULL,
+             replacement_unit_price_cents = NULL,
+             replacement_snapshot_deposit_cents = NULL,
+             replacement_client_agreed = NULL,
+             line_total_cents = $1
+           WHERE id = $2 AND order_id = $3`,
+          restored, itemId, orderId,
+        );
+      }
+      await recomputeTotals(db, order);
+      newStatus = await advanceCollectionStatus(db, orderId, order.status);
+      await recordOrderEvent(db, {
+        orderId, eventType: 'item_status',
+        fromStatus: order.status, toStatus: newStatus,
+        actorType: 'admin',
+        metadata: {
+          item_id: itemId, item_status: status,
+          replacement_product_id: replacement?.id ?? null,
+        },
+      });
+    });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ ok: false, error: err.code });
     }
-    if (!replacement.available || replacement.price_cents <= 0) {
-      return res.status(400).json({ ok: false, error: 'replacement_unavailable' });
-    }
+    throw err;
   }
-
-  await run(
-    'UPDATE order_items SET status = $1, replacement_product_id = $2 WHERE id = $3',
-    status, replacement_product_id, itemId,
-  );
-  // Un article manquant ne coûte rien : sa ligne tombe à 0.
-  if (status === 'manquant') {
-    await run('UPDATE order_items SET line_total_cents = 0 WHERE id = $1', itemId);
-  }
-  const updatedOrder = await get('SELECT * FROM orders WHERE id = $1', orderId);
-  let newStatus = updatedOrder.status;
-  await transaction(async (db) => {
-    await recomputeTotals(db, updatedOrder);
-    // Le ramassage a commencé (ou est fini) : le statut de la
-    // commande avance tout seul, sans que l'admin le change à la main.
-    newStatus = await advanceCollectionStatus(db, orderId, updatedOrder.status);
-  });
   const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
-  // Statut avancé tout seul (en préparation / prête) : le client est
-  // averti par notification push.
-  if (newStatus !== updatedOrder.status) {
+  if (newStatus !== previousStatus) {
     notifyOrderStatusChange(full, newStatus).catch((err) =>
       console.error('[fcm] notifyOrderStatusChange :', err.message),
     );
@@ -2257,7 +2695,11 @@ ordersRouter.patch('/orders/:id/items/:itemId/status', requireAdmin, async (req,
   return res.json({ ok: true, order: full });
 });
 
-// PATCH /api/orders/{id}/items/{itemId}/weight — poids réel pesé (admin).
+// PATCH /api/orders/{id}/items/{itemId}/weight — poids réel pesé
+// (admin). B02 : même transaction unique que le statut d'article
+// (ligne + total + taxes + consigne + commission + statut),
+// commande close refusée 409, produit au poids lu depuis le
+// snapshot de ligne, ligne manuelle refusée.
 ordersRouter.patch('/orders/:id/items/:itemId/weight', requireAdmin, async (req, res) => {
   const orderId = Number(req.params.id);
   const itemId = Number(req.params.itemId);
@@ -2267,40 +2709,67 @@ ordersRouter.patch('/orders/:id/items/:itemId/weight', requireAdmin, async (req,
       ok: false, error: 'weight_invalid', weight_min_g: 1, weight_max_g: COLLECTED_MAX_G,
     });
   }
-  const order = await get('SELECT * FROM orders WHERE id = $1', orderId);
-  if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
-  const item = await get(
-    `SELECT oi.*, p.sold_by_weight FROM order_items oi
-     JOIN products p ON p.id = oi.product_id
-     WHERE oi.id = $1 AND oi.order_id = $2`,
-    itemId, orderId,
-  );
-  if (!item) return res.status(404).json({ ok: false, error: 'item_not_found' });
-  if (!item.sold_by_weight) {
-    return res.status(400).json({ ok: false, error: 'not_sold_by_weight' });
+  let newStatus = null;
+  let previousStatus = null;
+  let totals = null;
+  try {
+    totals = await transaction(async (db) => {
+      const order = await db.get(
+        'SELECT * FROM orders WHERE id = $1 FOR UPDATE', orderId,
+      );
+      if (!order) throw orderError(404, 'order_not_found');
+      if (isClosedOrderStatus(order.status)) {
+        throw orderError(409, 'order_closed');
+      }
+      previousStatus = order.status;
+      const item = await db.get(
+        `SELECT oi.*,
+                COALESCE(oi.snapshot_sold_by_weight, p.sold_by_weight)
+                  AS sold_by_weight
+         FROM order_items oi
+         LEFT JOIN products p ON p.id = oi.product_id
+         WHERE oi.id = $1 AND oi.order_id = $2
+         FOR UPDATE OF oi`,
+        itemId, orderId,
+      );
+      if (!item) throw orderError(404, 'item_not_found');
+      if (item.product_id == null || order.order_source === 'manual_delivery') {
+        throw orderError(409, 'manual_line_not_collectable');
+      }
+      if (!item.sold_by_weight) {
+        throw orderError(400, 'not_sold_by_weight');
+      }
+      const line_total = Math.round((weight_grams * item.unit_price_cents) / 1000);
+      await db.run(
+        `UPDATE order_items
+         SET collected_weight_grams = $1, line_total_cents = $2,
+             status = 'collecte',
+             replacement_product_id = NULL,
+             replacement_product_name = NULL,
+             replacement_unit_price_cents = NULL,
+             replacement_snapshot_deposit_cents = NULL,
+             replacement_client_agreed = NULL
+         WHERE id = $3 AND order_id = $4`,
+        weight_grams, line_total, itemId, orderId,
+      );
+      const result = await recomputeTotals(db, order);
+      newStatus = await advanceCollectionStatus(db, orderId, order.status);
+      await recordOrderEvent(db, {
+        orderId, eventType: 'item_weight',
+        fromStatus: order.status, toStatus: newStatus,
+        actorType: 'admin',
+        metadata: { item_id: itemId, weight_grams },
+      });
+      return result;
+    });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ ok: false, error: err.code });
+    }
+    throw err;
   }
-
-  // Montant final = poids réel pesé × prix au kg.
-  const line_total = Math.round((weight_grams * item.unit_price_cents) / 1000);
-  await run(
-    `UPDATE order_items
-     SET collected_weight_grams = $1, line_total_cents = $2, status = 'collecte'
-     WHERE id = $3`,
-    weight_grams, line_total, itemId,
-  );
-  const updatedOrder = await get('SELECT * FROM orders WHERE id = $1', orderId);
-  let newStatus = updatedOrder.status;
-  const totals = await transaction(async (db) => {
-    const result = await recomputeTotals(db, updatedOrder);
-    // Pesée = début du ramassage : le statut de la commande avance
-    // tout seul, sans que l'admin le change à la main.
-    newStatus = await advanceCollectionStatus(db, orderId, updatedOrder.status);
-    return result;
-  });
   const full = await loadOrderWithItems(orderId, { includeHandoverCode: true, includeCommission: true });
-  // Statut avancé tout seul (en préparation / prête) : le client est
-  // averti par notification push.
-  if (newStatus !== updatedOrder.status) {
+  if (newStatus !== previousStatus) {
     notifyOrderStatusChange(full, newStatus).catch((err) =>
       console.error('[fcm] notifyOrderStatusChange :', err.message),
     );

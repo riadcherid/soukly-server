@@ -2,7 +2,8 @@
 // Voir plan : ../files/plan-appli-mobile-flutter.md (§4 tableau des routes).
 import 'dotenv/config';
 import express from 'express';
-import { initSchema } from './db.js';
+import { get, initSchema } from './db.js';
+import { checkReadiness, SERVER_VERSION } from './ops.js';
 import { seedCatalogIfEmpty, syncCatalogCategories, syncProductImages, syncReceiptProducts } from './seed.js';
 import { catalogRouter } from './catalog.js';
 import { authRouter } from './auth.js';
@@ -26,6 +27,7 @@ import { favoritesRouter } from './favorites.js';
 import { authV2Router, adminAccountsRouter } from './auth-v2.js';
 import { identityRouter, migrateIdentities } from './identity.js';
 import { adminBatchingRouter, batchingRouter } from './batching.js';
+import { adminSupportRouter, supportRouter } from './support.js';
 import { adminFinanceRouter, financeRouter } from './finance-routes.js';
 
 await initSchema();
@@ -84,8 +86,21 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+// Liveness (B04) : le processus répond. Ne vérifie ni la base
+// ni les services — c'est le rôle de /api/ready.
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'soukly-server', version: '0.9.1' });
+  res.json({ ok: true, service: 'soukly-server', version: SERVER_VERSION });
+});
+
+// Readiness (B04) : SELECT 1 PostgreSQL + état minimal sans
+// secrets. 503 si la base ne répond pas (aucune commande ne
+// peut être conservée), 200 sinon. SMS non configuré rapporté
+// tel quel (différé par décision Riad, jamais simulé).
+app.get('/api/ready', async (req, res) => {
+  const { status, body } = await checkReadiness({
+    query: (sql) => get(sql),
+  });
+  res.status(status).json(body);
 });
 
 // Page de confidentialité (URL exigée par Google Play et l'App Store).
@@ -113,6 +128,7 @@ app.use('/api', favoritesRouter);
 app.use('/api', batchingRouter);
 app.use('/api', financeRouter);
 app.use('/api', addressRouter);
+app.use('/api', supportRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/admin', uploadRouter);
 app.use('/api/admin', reportsRouter);
@@ -122,6 +138,7 @@ app.use('/api/admin', adminAccountsRouter);
 app.use('/api/admin', adminReviewsRouter);
 app.use('/api/admin', adminBatchingRouter);
 app.use('/api/admin', adminFinanceRouter);
+app.use('/api/admin', adminSupportRouter);
 app.use('/api/images', imagesRouter);
 app.use('/api', googleRouter);
 

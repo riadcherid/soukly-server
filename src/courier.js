@@ -15,14 +15,19 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
-import { all, get, run } from './db.js';
+import { all, get, run, transaction } from './db.js';
 import { identityStatusForAccount } from './identity-sync.js';
 import { JWT_SECRET, JWT_VERIFY_OPTIONS } from './security.js';
 import {
+  isClosedOrderStatus,
   isValidHandoverCode,
   loadOrderWithItems,
+  orderError,
   publicCourierRequestOrder,
+  recordCollection,
+  recordOrderEvent,
   serializeOrdersWithItems,
+  validateAmountCollected,
 } from './orders.js';
 import { sendOrderReceipt } from './email.js';
 import {
@@ -256,10 +261,15 @@ courierRouter.get('/courier/requests', requireCourier, requireCourierBusiness, a
 
 // POST /api/courier/requests/{id}/accept — accepter une demande
 // de livreur : le PREMIER livreur qui accepte est assigné.
-// Mise à jour atomique conditionnée à courier_id IS NULL : deux
-// acceptations concurrentes = une seule gagne, l'autre reçoit
-// 409 request_closed (« déjà prise »). Le commerce et l'admin
-// sont prévenus avec le nom du livreur.
+// LIV-01/B02 : transaction unique — verrou livreur, plafond
+// (4 absolu finance v1.0, ou max du mode Smart Batching si
+// activé) recompté sous verrou, assignation conditionnelle,
+// journal financier de la garantie et événement, ensemble ou
+// rien. Aucune erreur avalée : si le journal échoue,
+// l'assignation est annulée (rollback) et l'erreur remonte.
+// Deux acceptations concurrentes (même livreur sur deux
+// demandes, ou deux livreurs sur la même) : une gagne, l'autre
+// 409 (request_closed ou batching_max_orders).
 courierRouter.post(
   '/courier/requests/:id/accept',
   requireCourier,
@@ -269,45 +279,63 @@ courierRouter.post(
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(404).json({ ok: false, error: 'order_not_found' });
     }
-    // Smart Batching activé : nombre max du mode respecté même
-    // par l'acceptation historique (premier qui accepte).
-    const batching = await import('./batching.js').catch(() => null);
-    if (batching) {
-      const can = await batching.courierCanAcceptMore(req.courier.id);
-      if (!can.ok) {
-        return res.status(409).json({ ok: false, error: can.error, mode: can.mode });
-      }
+    const batching = await import('./batching.js');
+    const can = await batching.courierCanAcceptMore(req.courier.id);
+    if (!can.ok) {
+      return res.status(409).json({ ok: false, error: can.error, mode: can.mode });
     }
+    const maxOrders = Math.min(4, can.max_orders ?? 4);
+    const finance = await import('./finance-core.js');
     const now = new Date().toISOString();
-    const result = await run(
-      `UPDATE orders SET courier_id = $1, updated_at = $2
-       WHERE id = $3
-         AND courier_id IS NULL
-         AND courier_requested_at IS NOT NULL
-         AND mode = 'livraison'
-         AND status IN ('en_preparation', 'prete')
-       RETURNING *`,
-      req.courier.id,
-      now,
-      id,
-    );
-    if (result.rows.length === 0) {
-      const order = await get('SELECT * FROM orders WHERE id = $1', id);
-      if (!order || !order.courier_requested_at) {
-        return res.status(404).json({ ok: false, error: 'request_not_found' });
-      }
-      return res.status(409).json({ ok: false, error: 'request_closed' });
-    }
-    // Garantie livreur figée transférée au journal (idempotent).
     try {
-      const finance = await import('./finance-core.js');
-      const { transaction } = await import('./db.js');
       await transaction(async (db) => {
-        const row = await db.get('SELECT * FROM orders WHERE id = $1', id);
-        await finance.recordCourierAssignment(db, row, req.courier.id);
+        // Verrou livreur : sérialise ses acceptations concurrentes
+        // pour que le plafond soit exact.
+        await db.get('SELECT id FROM couriers WHERE id = $1 FOR UPDATE',
+          req.courier.id);
+        const active = await db.get(
+          `SELECT COUNT(*)::int AS n FROM orders
+            WHERE courier_id = $1 AND mode = 'livraison'
+              AND status IN ('en_preparation', 'prete', 'en_livraison')`,
+          req.courier.id,
+        );
+        if (active.n >= maxOrders) {
+          throw orderError(409, 'batching_max_orders');
+        }
+        const result = await db.run(
+          `UPDATE orders SET courier_id = $1, updated_at = $2
+           WHERE id = $3
+             AND courier_id IS NULL
+             AND courier_requested_at IS NOT NULL
+             AND mode = 'livraison'
+             AND status IN ('en_preparation', 'prete')
+           RETURNING *`,
+          req.courier.id, now, id,
+        );
+        if (result.rows.length === 0) {
+          const order = await db.get(
+            'SELECT courier_requested_at FROM orders WHERE id = $1', id);
+          if (!order || !order.courier_requested_at) {
+            throw orderError(404, 'request_not_found');
+          }
+          throw orderError(409, 'request_closed');
+        }
+        // Garantie livreur au journal financier, même transaction.
+        await finance.recordCourierAssignment(
+          db, result.rows[0], req.courier.id);
+        await recordOrderEvent(db, {
+          orderId: id, eventType: 'courier_assignment',
+          fromStatus: result.rows[0].status,
+          toStatus: result.rows[0].status,
+          actorType: 'courier', actorId: req.courier.id,
+          metadata: { via: 'request_accept' },
+        });
       });
     } catch (err) {
-      console.error('[finance] assignment ledger :', err.message);
+      if (err.status) {
+        return res.status(err.status).json({ ok: false, error: err.code });
+      }
+      throw err;
     }
     const full = await loadOrderWithItems(id, { includeCourierPay: true });
     notifyCourierRequestAccepted(
@@ -316,10 +344,8 @@ courierRouter.post(
     ).catch((err) =>
       console.error('[fcm] notifyCourierRequestAccepted :', err.message),
     );
-    // Suivi client : compte Soukly rattaché par téléphone (déjà
-    // visible dans ses commandes) ou lien /track partagé par le
-    // commerce. Envoi SMS du lien = phase SMS en dernier, hook
-    // sans envoi pour l'instant.
+    // Lien de suivi partagé manuellement par le commerce ; envoi
+    // SMS = phase SMS en dernier, hook sans envoi pour l'instant.
     notifyTrackingLinkSms(full).catch(() => {});
     return res.json({ ok: true, order: full });
   },
@@ -342,17 +368,87 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
   if (order.status !== 'en_preparation' && order.status !== 'prete') {
     return res.status(409).json({ ok: false, error: 'order_not_ready' });
   }
-  await run(
-    `UPDATE orders SET status = $1, updated_at = $2,
-       picked_up_at = COALESCE(picked_up_at, $2) WHERE id = $3`,
-    'en_livraison', new Date().toISOString(), id,
-  );
+  // B02 : transition conditionnelle atomique (statut +
+  // assignation + mode) — concurrente d'une annulation, d'une
+  // clôture ou d'un changement de livreur, une seule gagne.
+  const started = await transaction(async (db) => {
+    const result = await db.run(
+      // LIV-01 : picked_up_at = ramassage réel. Départ depuis
+      // « prete » = marchandise en main ; départ anticipé depuis
+      // « en_preparation » (le livreur se rend au commerce) ne le
+      // pose pas — POST /picked-up le posera au ramassage.
+      `UPDATE orders SET status = 'en_livraison', updated_at = $1,
+         picked_up_at = CASE WHEN status = 'prete'
+                             THEN COALESCE(picked_up_at, $1)
+                             ELSE picked_up_at END
+       WHERE id = $2 AND courier_id = $3 AND mode = 'livraison'
+         AND status IN ('en_preparation', 'prete')
+       RETURNING *`,
+      new Date().toISOString(), id, req.courier.id,
+    );
+    if (result.rows.length === 0) return null;
+    await recordOrderEvent(db, {
+      orderId: id, eventType: 'status_transition',
+      fromStatus: order.status, toStatus: 'en_livraison',
+      actorType: 'courier', actorId: req.courier.id,
+    });
+    return result.rows[0];
+  });
+  if (!started) {
+    const fresh = await loadAssignedOrder(id, req.courier.id);
+    if (!fresh) return res.status(404).json({ ok: false, error: 'order_not_found' });
+    if (fresh.status === 'en_livraison') {
+      return res.json({ ok: true, order: await loadOrderWithItems(id) });
+    }
+    return res.status(409).json({
+      ok: false,
+      error: isClosedOrderStatus(fresh.status) ? 'order_closed' : 'order_not_ready',
+    });
+  }
   const full = await loadOrderWithItems(id);
   // Livreur en route : le client est averti par notification push.
   notifyOrderStatusChange(full, 'en_livraison').catch((err) =>
     console.error('[fcm] notifyOrderStatusChange :', err.message),
   );
   return res.json({ ok: true, order: full });
+});
+
+// POST /api/courier/deliveries/{id}/picked-up — ramassage réel
+// confirmé par le livreur (LIV-01) : pose picked_up_at une
+// seule fois, seulement en livraison et assigné à lui.
+// Idempotent si déjà posé. Départ depuis « prete » le pose déjà.
+courierRouter.post('/courier/deliveries/:id/picked-up', requireCourier, requireCourierBusiness, async (req, res) => {
+  const id = Number(req.params.id);
+  const now = new Date().toISOString();
+  const updated = await transaction(async (db) => {
+    const result = await db.run(
+      `UPDATE orders SET picked_up_at = $1, updated_at = $1
+       WHERE id = $2 AND courier_id = $3 AND status = 'en_livraison'
+         AND picked_up_at IS NULL
+       RETURNING *`,
+      now, id, req.courier.id,
+    );
+    if (result.rows.length === 0) return null;
+    await recordOrderEvent(db, {
+      orderId: id, eventType: 'picked_up',
+      fromStatus: 'en_livraison', toStatus: 'en_livraison',
+      actorType: 'courier', actorId: req.courier.id,
+    });
+    return result.rows[0];
+  });
+  if (!updated) {
+    const order = await loadAssignedOrder(id, req.courier.id);
+    if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
+    if (order.status === 'en_livraison' && order.picked_up_at) {
+      return res.json({ ok: true, order: await loadOrderWithItems(id) });
+    }
+    return res.status(409).json({
+      ok: false,
+      error: isClosedOrderStatus(order.status)
+        ? 'order_closed' : 'order_not_in_delivery',
+    });
+  }
+  return res.json({ ok: true, order: await loadOrderWithItems(id) });
 });
 
 // POST /api/courier/deliveries/{id}/position — envoyer sa position
@@ -373,14 +469,22 @@ courierRouter.post('/courier/deliveries/:id/position', requireCourier, requireCo
     return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
   }
   const now = new Date().toISOString();
-  await run(
+  // B02 : insertion conditionnée à l'état réel (en_livraison,
+  // assigné à ce livreur) — pas de position sur commande close
+  // ou réassignée entre la lecture et l'écriture.
+  const positioned = await run(
     `INSERT INTO courier_positions (order_id, courier_id, lat, lng, updated_at)
-     VALUES ($1, $2, $3, $4, $5)
+     SELECT $1, $2, $3, $4, $5 FROM orders
+      WHERE id = $1 AND courier_id = $2 AND status = 'en_livraison'
      ON CONFLICT (order_id) DO UPDATE
      SET courier_id = EXCLUDED.courier_id, lat = EXCLUDED.lat,
-         lng = EXCLUDED.lng, updated_at = EXCLUDED.updated_at`,
+         lng = EXCLUDED.lng, updated_at = EXCLUDED.updated_at
+     RETURNING order_id`,
     id, req.courier.id, lat, lng, now,
   );
+  if (positioned.rows.length === 0) {
+    return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
+  }
   // Smart Batching : position vivante du livreur + itinéraire/ETA
   // de ses commandes actives recalculés (jamais bloquant).
   import('./batching.js')
@@ -395,19 +499,51 @@ courierRouter.post('/courier/deliveries/:id/position', requireCourier, requireCo
 // et à la confirmation par photo de dépôt (v0.7.3).
 // Notifications push : remise par code → le client (« Commande
 // livrée ») ; dépôt avec photo → le client ET l'admin (v0.7.4).
-async function finalizeDelivery(order, { viaDropoff = false } = {}) {
+async function finalizeDelivery(order, {
+  viaDropoff = false, courierId = null, amountCollectedCents = null,
+  dropoffAuthorized = false,
+} = {}) {
   const now = new Date().toISOString();
   const finalTotal = order.final_total_cents ?? order.total_cents;
-  const updated = await run(
-    `UPDATE orders SET status = $1, final_total_cents = $2, updated_at = $3
-     WHERE id = $4 AND status = 'en_livraison' RETURNING id`,
-    'terminee', finalTotal, now, order.id,
-  );
-  if (updated.rows.length === 0) {
-    // Déjà terminée par une requête concurrente : idempotent.
-    return loadOrderWithItems(order.id);
+  // B02 : clôture conditionnelle (statut + assignation) dans une
+  // transaction avec l'encaissement déclaré et l'événement.
+  // Sans montant déclaré, payment_status reste 'pending' :
+  // livrée ≠ payée. Déjà terminée par une requête concurrente =
+  // idempotent ; annulée entre-temps = 409.
+  const outcome = await transaction(async (db) => {
+    const updated = await db.run(
+      `UPDATE orders SET status = 'terminee', final_total_cents = $1,
+         updated_at = $2
+       WHERE id = $3 AND status = 'en_livraison'
+         AND courier_id IS NOT DISTINCT FROM $4
+       RETURNING *`,
+      finalTotal, now, order.id, courierId ?? order.courier_id ?? null,
+    );
+    if (updated.rows.length === 0) return { transitioned: false };
+    if (amountCollectedCents > 0) {
+      await recordCollection(db, updated.rows[0], {
+        amountCents: amountCollectedCents,
+        collectedBy: `courier:${courierId ?? order.courier_id}`,
+      });
+    }
+    await db.run('DELETE FROM courier_positions WHERE order_id = $1', order.id);
+    await recordOrderEvent(db, {
+      orderId: order.id, eventType: 'status_transition',
+      fromStatus: 'en_livraison', toStatus: 'terminee',
+      actorType: 'courier', actorId: courierId ?? order.courier_id,
+      metadata: { via_dropoff: viaDropoff, dropoff_authorized: dropoffAuthorized },
+    });
+    return { transitioned: true };
+  });
+  if (!outcome.transitioned) {
+    const fresh = await get('SELECT * FROM orders WHERE id = $1', order.id);
+    if (fresh?.status === 'terminee' &&
+        (courierId == null || fresh.courier_id === courierId)) {
+      return loadOrderWithItems(order.id);
+    }
+    throw orderError(409, isClosedOrderStatus(fresh?.status)
+      ? 'order_closed' : 'transition_invalid');
   }
-  await run('DELETE FROM courier_positions WHERE order_id = $1', order.id);
   if (!order.receipt_email_sent_at) {
     sendOrderReceipt(order.id).catch((err) => console.error('[receipt]', err.message));
   }
@@ -455,9 +591,23 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, requireCou
     }
     return res.status(403).json({ ok: false, error: 'handover_code_invalid' });
   }
+  const collected = validateAmountCollected(req.body);
+  if (collected.error) {
+    return res.status(400).json({ ok: false, error: collected.error });
+  }
   handoverAttempts.reset(`${req.courier.id}:${id}`);
-  const finished = await finalizeDelivery(order);
-  return res.json({ ok: true, order: finished });
+  try {
+    const finished = await finalizeDelivery(order, {
+      courierId: req.courier.id,
+      amountCollectedCents: collected.amount_collected_cents,
+    });
+    return res.json({ ok: true, order: finished });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ ok: false, error: err.code });
+    }
+    throw err;
+  }
 });
 
 // POST /api/courier/deliveries/{id}/dropoff-photo — envoyer la photo
@@ -488,10 +638,16 @@ courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, requ
       if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
       return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
     }
-    await run(
-      'UPDATE orders SET dropoff_photo_key = $1, updated_at = $2 WHERE id = $3',
-      req.file.filename, new Date().toISOString(), id,
+    const photoSaved = await run(
+      `UPDATE orders SET dropoff_photo_key = $1, updated_at = $2
+       WHERE id = $3 AND courier_id = $4 AND status = 'en_livraison'
+       RETURNING id`,
+      req.file.filename, new Date().toISOString(), id, req.courier.id,
     );
+    if (photoSaved.rows.length === 0) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
+    }
     await registerUploadedFile({
       imageKey: req.file.filename, ownerType: 'courier',
       ownerId: req.courier.id, purpose: 'dropoff_proof',
@@ -519,6 +675,29 @@ courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, re
   if (!order.dropoff_photo_key) {
     return res.status(400).json({ ok: false, error: 'dropoff_photo_required' });
   }
-  const finished = await finalizeDelivery(order, { viaDropoff: true });
-  return res.json({ ok: true, order: finished });
+  const collected = validateAmountCollected(req.body);
+  if (collected.error) {
+    return res.status(400).json({ ok: false, error: collected.error });
+  }
+  // LIV-01 garde-fous dépôt : le livreur atteste explicitement
+  // que le client a autorisé le dépôt (instruction/note), et un
+  // paiement encore dû sans encaissement déclaré bloque sauf
+  // autorisation explicite — l'écart reste alors journalisé
+  // (payment_status pending/partial + événement), jamais « payé ».
+  if (req.body?.dropoff_authorized !== true) {
+    return res.status(409).json({ ok: false, error: 'dropoff_not_authorized' });
+  }
+  try {
+    const finished = await finalizeDelivery(order, {
+      viaDropoff: true, courierId: req.courier.id,
+      amountCollectedCents: collected.amount_collected_cents,
+      dropoffAuthorized: true,
+    });
+    return res.json({ ok: true, order: finished });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ ok: false, error: err.code });
+    }
+    throw err;
+  }
 });

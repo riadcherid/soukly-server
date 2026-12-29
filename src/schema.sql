@@ -1190,3 +1190,144 @@ ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS delivery_fee_cents INTEGER;
 ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS tip_cents INTEGER;
 ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS complement_cents INTEGER;
 ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS guaranteed_cents INTEGER;
+
+-- B02 (audit ChatGPT 2026-12-28) : intégrité transactionnelle des
+-- commandes. Additif et idempotent, rejoué à chaque démarrage.
+-- 1) Snapshots de ligne : catégorie/règles fiscales/consigne/poids
+--    figés à la commande (et pour le remplacement, au moment du
+--    remplacement) — un recalcul de collecte ne lit plus le
+--    catalogue courant. original_line_total_cents permet la
+--    réintégration exacte d'un article marqué manquant puis
+--    retrouvé. Remplissage des anciennes lignes depuis le
+--    catalogue actuel : meilleure approximation possible, une
+--    seule fois (colonnes NULL seulement), jamais réécrit ensuite.
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS snapshot_category_key TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS snapshot_sold_by_weight BOOLEAN;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS snapshot_prepared BOOLEAN;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS snapshot_tax_exempt BOOLEAN;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS snapshot_deposit_cents INTEGER;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS original_line_total_cents INTEGER;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS replacement_product_name TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS replacement_unit_price_cents INTEGER;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS replacement_snapshot_deposit_cents INTEGER;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS replacement_client_agreed BOOLEAN;
+UPDATE order_items oi SET
+  snapshot_category_key = COALESCE(oi.snapshot_category_key, p.category_key),
+  snapshot_sold_by_weight = COALESCE(oi.snapshot_sold_by_weight, p.sold_by_weight),
+  snapshot_prepared = COALESCE(oi.snapshot_prepared, p.prepared),
+  snapshot_tax_exempt = COALESCE(oi.snapshot_tax_exempt, p.tax_exempt),
+  snapshot_deposit_cents = COALESCE(oi.snapshot_deposit_cents, p.deposit_cents)
+FROM products p
+WHERE p.id = oi.product_id
+  AND (oi.snapshot_category_key IS NULL OR oi.snapshot_deposit_cents IS NULL);
+UPDATE order_items oi SET
+  replacement_product_name = COALESCE(oi.replacement_product_name, rp.name),
+  replacement_unit_price_cents = COALESCE(oi.replacement_unit_price_cents, rp.price_cents),
+  replacement_snapshot_deposit_cents =
+    COALESCE(oi.replacement_snapshot_deposit_cents, rp.deposit_cents)
+FROM products rp
+WHERE rp.id = oi.replacement_product_id
+  AND oi.replacement_snapshot_deposit_cents IS NULL;
+-- Montant d'origine : total actuel si non nul, sinon reconstruit
+-- depuis le prix unitaire figé (poids choisi ou quantité).
+UPDATE order_items SET original_line_total_cents = CASE
+    WHEN line_total_cents > 0 THEN line_total_cents
+    WHEN weight_grams IS NOT NULL
+      THEN ROUND(weight_grams * unit_price_cents / 1000.0)::int
+    ELSE quantity * unit_price_cents
+  END
+WHERE original_line_total_cents IS NULL;
+
+-- 2) Paiement réellement encaissé (cash/débit à la remise) :
+--    payment_method dit le moyen CHOISI, jamais « payé ». Sans
+--    encaissement enregistré, payment_status reste 'pending',
+--    y compris sur les anciennes commandes terminées (aucune
+--    preuve rétroactive inventée). Aucune donnée de carte.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT
+  NOT NULL DEFAULT 'pending';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS amount_collected_cents INTEGER
+  NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS collected_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS collected_by TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS settlement_status TEXT
+  NOT NULL DEFAULT 'pending';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'orders_payment_status_check') THEN
+    ALTER TABLE orders ADD CONSTRAINT orders_payment_status_check
+      CHECK (payment_status IN ('pending', 'partial', 'collected',
+        'failed', 'refund_due', 'refunded', 'not_required'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'orders_settlement_status_check') THEN
+    ALTER TABLE orders ADD CONSTRAINT orders_settlement_status_check
+      CHECK (settlement_status IN
+        ('pending', 'settled', 'not_required', 'disputed'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'orders_amount_collected_check') THEN
+    ALTER TABLE orders ADD CONSTRAINT orders_amount_collected_check
+      CHECK (amount_collected_cents >= 0);
+  END IF;
+END $$;
+
+-- Journal de caisse/règlement append-only : chaque encaissement,
+-- écart ou règlement est un événement distinct (aussi après
+-- clôture, sans rouvrir la commande). Jamais de numéro de carte.
+CREATE TABLE IF NOT EXISTS order_payment_events (
+  id SERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL
+    CHECK (event_type IN ('collection', 'settlement', 'adjustment')),
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  payment_method TEXT,
+  collected_by TEXT,
+  previous_payment_status TEXT,
+  new_payment_status TEXT,
+  settlement_status TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_payment_events_order
+  ON order_payment_events (order_id, id);
+
+-- Journal d'événements de commande append-only (transitions,
+-- assignations, modifications de collecte) : acteur par rôle/id
+-- seulement, aucune donnée personnelle dans metadata.
+CREATE TABLE IF NOT EXISTS order_events (
+  id SERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  from_status TEXT,
+  to_status TEXT,
+  actor_type TEXT,
+  actor_id INTEGER,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_events_order
+  ON order_events (order_id, id);
+
+-- SAV-01 fondation (2026-12-28) : tickets d'assistance client
+-- minimaux. Pas de remboursement automatique, pas de SLA, pas
+-- de messagerie temps réel : plan P0-A/P0-B et décisions Riad
+-- dans le compte rendu du lot B02/B04/LIV-01/SAV-01.
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id SERIAL PRIMARY KEY,
+  customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+  category TEXT NOT NULL
+    CHECK (category IN ('commande', 'livraison', 'paiement',
+      'produit', 'compte', 'autre')),
+  subject TEXT NOT NULL,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open'
+    CHECK (status IN ('open', 'in_progress', 'resolved', 'closed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_customer
+  ON support_tickets (customer_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_status
+  ON support_tickets (status, id DESC);

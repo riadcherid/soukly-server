@@ -194,7 +194,7 @@ async function applyPlanEtas(db, plan, { notifyDelay = true } = {}) {
       Number(orderId),
     );
     await db.run(
-      'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2',
+      'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
       etaIso, Number(orderId),
     );
     const beforeMs = toMs(before?.estimated_delivery_at);
@@ -268,7 +268,7 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
     if (ranked.length === 0) {
       waiting += 1;
       await run(
-        'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2',
+        'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
         waitingEtaAt({ now, queuePosition, config }), row.id,
       );
       queuePosition += 1;
@@ -317,7 +317,7 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
     offersCreated += 1;
     courier.active_orders.push(candidate);
     await run(
-      'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2',
+      'UPDATE orders SET estimated_delivery_at = $1 WHERE id = $2 AND status NOT IN (\'terminee\', \'annulee\')',
       evaluation.candidate_eta_at, row.id,
     );
     notifyCourier(courier.id, {
@@ -354,8 +354,8 @@ export async function courierCanAcceptMore(courierId) {
       courierId, ACTIVE_STATUSES,
     );
     return active.n >= 4
-      ? { ok: false, error: 'batching_max_orders', mode: 'shortage' }
-      : { ok: true };
+      ? { ok: false, error: 'batching_max_orders', mode: 'shortage', max_orders: 4 }
+      : { ok: true, max_orders: 4 };
   }
   const now = Date.now();
   const pending = await loadPendingOrders({ all, get, run });
@@ -371,9 +371,10 @@ export async function courierCanAcceptMore(courierId) {
     courierId, ACTIVE_STATUSES,
   );
   if (active.n >= config.modes[mode].max_orders) {
-    return { ok: false, error: 'batching_max_orders', mode };
+    return { ok: false, error: 'batching_max_orders', mode,
+      max_orders: config.modes[mode].max_orders };
   }
-  return { ok: true, mode };
+  return { ok: true, mode, max_orders: config.modes[mode].max_orders };
 }
 
 /// Enregistre la position vivante et recalcule itinéraire + ETA
@@ -411,7 +412,9 @@ async function assignOrderToCourier(tx, {
 }) {
   const updated = await tx.run(
     `UPDATE orders SET courier_id = $1, updated_at = $2
-     WHERE id = $3 AND courier_id IS NULL RETURNING id`,
+     WHERE id = $3 AND courier_id IS NULL AND mode = 'livraison'
+       AND status IN ('en_preparation', 'prete')
+     RETURNING id`,
     courier.id, nowIso, order.id,
   );
   if (updated.rows.length === 0) return false;

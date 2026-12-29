@@ -392,7 +392,7 @@ test('rating_average / rating_count dans les sérialiseurs existants', () => {
   assert.equal(catalogProduct.rating_count, 0);
 });
 
-test('schéma et montage : tables avis, routeurs, version 0.9.0', () => {
+test('schéma et montage : tables avis, routeurs, version serveur', () => {
   const schema = fs.readFileSync(
     new URL('../src/schema.sql', import.meta.url),
     'utf8',
@@ -413,5 +413,5 @@ test('schéma et montage : tables avis, routeurs, version 0.9.0', () => {
   );
   assert.ok(index.includes("app.use('/api', reviewsRouter)"));
   assert.ok(index.includes("app.use('/api/admin', adminReviewsRouter)"));
-  assert.ok(index.includes("version: '0.9.0'"));
+  assert.ok(index.includes('version: SERVER_VERSION'));
 });

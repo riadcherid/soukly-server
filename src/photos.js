@@ -16,7 +16,12 @@ import { get, run } from './db.js';
 import { JWT_SECRET, safeEqual } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const UPLOAD_DIR = path.join(__dirname, '..', 'data', 'uploads');
+// B04 : dossier configurable (MEDIA_STORAGE_DIR) pour pointer
+// sur un disque persistant Render sans changer le code ; défaut
+// historique data/uploads. Voir EXPLOITATION.md (décision Riad).
+export const UPLOAD_DIR = process.env.MEDIA_STORAGE_DIR
+  ? path.resolve(process.env.MEDIA_STORAGE_DIR)
+  : path.join(__dirname, '..', 'data', 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 Mo

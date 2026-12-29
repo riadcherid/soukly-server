@@ -239,8 +239,15 @@ test('transitions commerce refusées : sauts, fermées, motif requis', () => {
       current,
     );
   }
-  // Le commerce ne termine ni ne livre lui-même.
-  for (const status of ['terminee', 'en_livraison', 'recue', '']) {
+  // B02 : le commerce termine seulement sa cueillette prête ;
+  // depuis « recue », terminee est un saut invalide. Il ne livre
+  // jamais lui-même.
+  assert.equal(
+    validateMerchantOrderTransition('recue', { status: 'terminee' },
+      { mode: 'cueillette' }).error,
+    'transition_invalid',
+  );
+  for (const status of ['en_livraison', 'recue', '']) {
     assert.equal(
       validateMerchantOrderTransition('recue', { status }).error,
       'status_invalid',
