@@ -12,7 +12,9 @@ import { adminRouter } from './admin.js';
 import { courierRouter } from './courier.js';
 import { fcmStatus, notificationsRouter } from './notifications.js';
 import { googleRouter } from './google.js';
-import { imagesRouter, uploadRouter } from './photos.js';
+import {
+  imagesRouter, retryPendingSensitiveDeletions, uploadRouter,
+} from './photos.js';
 import { quoteFees } from './fees.js';
 import { rateLimit } from './rate-limit.js';
 import { PRIVACY_HTML } from './privacy.js';
@@ -46,6 +48,16 @@ for (const warning of productionSecretIssues().warnings) {
 }
 
 await initSchema();
+
+// ID-PRIV-01 : retry des suppressions de pièces en quarantaine.
+try {
+  const retried = await retryPendingSensitiveDeletions();
+  if (retried.pending > 0) {
+    console.log('[identity] suppressions en attente :', retried);
+  }
+} catch (err) {
+  console.error('[identity] retry suppressions échoué :', err.message);
+}
 
 // Identité unique multirôle (v28) : rattache les comptes
 // historiques (client/commerce/livreur) par courriel, idempotent.

@@ -18,11 +18,11 @@
 //   décidé et motif de refus ;
 // - journal d'audit admin sans PII (id client, décision, type).
 //
-// Limite B04 : le stockage médias Render est éphémère sans
-// disque persistant. Ne pas collecter de vraies pièces en
-// production avant stockage persistant sécurisé : poser
-// IDENTITY_DOCS_ENABLED=0 pour couper l'upload (la vérification
-// manuelle admin reste possible, ex. compte de Riad).
+// ID-PRIV-01 fail-closed : upload de pièces DÉSACTIVÉ par
+// défaut (stockage médias Render éphémère, B04). Activé
+// seulement par IDENTITY_DOCS_ENABLED=1 explicite, une fois le
+// stockage persistant sécurisé en place. La vérification
+// manuelle admin reste possible (ex. compte de Riad).
 import { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,8 +33,10 @@ import {
   UPLOAD_DIR,
   photoUpload,
   photoUploadError,
+  deleteSensitiveUploadedFile,
   privatePhotoUrl,
   registerUploadedFile,
+  retryPendingSensitiveDeletions,
   validateUploadedPhoto,
 } from './photos.js';
 import { rateLimit } from './rate-limit.js';
@@ -43,7 +45,7 @@ export const IDENTITY_DOCUMENT_TYPES = ['passport', 'driver_license'];
 const ADMIN_IMAGE_TTL_MS = 10 * 60 * 1000;
 
 export function identityDocsEnabled() {
-  return process.env.IDENTITY_DOCS_ENABLED !== '0';
+  return process.env.IDENTITY_DOCS_ENABLED === '1';
 }
 
 export function publicIdentityVerification(row) {
@@ -59,17 +61,15 @@ export function publicIdentityVerification(row) {
   };
 }
 
-/// Supprime l'image de pièce (disque + métadonnées). Best effort
-/// disque, métadonnées dans la transaction fournie si présente.
-async function deleteIdentityImage(db, imageKey) {
-  if (!imageKey) return;
-  const query = db?.run || run;
-  await query('DELETE FROM uploaded_files WHERE image_key = $1', imageKey)
-    .catch(() => {});
-  const filePath = path.resolve(UPLOAD_DIR, String(imageKey));
-  if (filePath.startsWith(path.resolve(UPLOAD_DIR) + path.sep)) {
-    await fs.promises.unlink(filePath).catch(() => {});
-  }
+/// Supprime l'image de pièce (ID-PRIV-01) : métadonnée privée
+/// + deletion_pending d'abord, suppression disque ensuite,
+/// quarantaine inaccessible + retry si échec. Jamais d'orphelin
+/// public, jamais d'erreur avalée en succès : renvoie false si
+/// la suppression reste en attente (retry au démarrage et avant
+/// la file admin).
+async function deleteIdentityImage(imageKey) {
+  if (!imageKey) return true;
+  return deleteSensitiveUploadedFile(imageKey);
 }
 
 export const identityVerificationRouter = Router();
@@ -99,7 +99,9 @@ identityVerificationRouter.post(
         ok: false,
         error: 'identity_docs_disabled',
         message: 'La vérification par pièce est temporairement ' +
-          'indisponible. Le débit Interac reste disponible.',
+          'indisponible. Le paiement comptant et le débit Interac ' +
+          'à la livraison restent réservés aux clients dont ' +
+          'l’identité est déjà vérifiée.',
       });
     }
     photoUpload.single('photo')(req, res, async (err) => {
@@ -139,7 +141,9 @@ identityVerificationRouter.post(
       }
       const now = new Date().toISOString();
       const previousKey = req.customer.identity_image_key;
-      const updated = await transaction(async (db) => {
+      let updated;
+      try {
+        updated = await transaction(async (db) => {
         const result = await db.run(
           `UPDATE customers SET
              identity_verification_status = 'pending',
@@ -155,23 +159,34 @@ identityVerificationRouter.post(
            RETURNING *`,
           documentType, req.file.filename, now, req.customer.id,
         );
-        return result.rows[0] || null;
-      });
+        const row = result.rows[0] || null;
+        if (row) {
+          // Métadonnée privée DANS la même transaction, mode
+          // strict : aucun fichier sans métadonnée, aucune
+          // erreur DB avalée (ID-PRIV-01).
+          await registerUploadedFile({
+            imageKey: req.file.filename,
+            ownerType: 'customer',
+            ownerId: req.customer.id,
+            purpose: 'identity_document',
+            visibility: 'private',
+            db, strict: true,
+          });
+        }
+        return row;
+        });
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
       if (!updated) {
         cleanup();
         return res.status(409).json({
           ok: false, error: 'identity_already_verified',
         });
       }
-      await registerUploadedFile({
-        imageKey: req.file.filename,
-        ownerType: 'customer',
-        ownerId: req.customer.id,
-        purpose: 'identity_document',
-        visibility: 'private',
-      });
       if (previousKey && previousKey !== req.file.filename) {
-        await deleteIdentityImage(null, previousKey);
+        await deleteIdentityImage(previousKey);
       }
       return res.status(201).json({
         ok: true,
@@ -204,7 +219,7 @@ identityVerificationRouter.delete(
       );
       return result.rows[0];
     });
-    await deleteIdentityImage(null, imageKey);
+    await deleteIdentityImage(imageKey);
     return res.json({
       ok: true,
       identity_verification: publicIdentityVerification(updated),
@@ -220,6 +235,7 @@ adminIdentityVerificationRouter.get(
   '/identity-verifications',
   requireAdmin,
   async (req, res) => {
+    await retryPendingSensitiveDeletions().catch(() => null);
     const status = String(req.query.status || 'pending');
     if (!['pending', 'verified', 'refused', 'none'].includes(status)) {
       return res.status(400).json({ ok: false, error: 'status_invalid' });
@@ -242,7 +258,7 @@ adminIdentityVerificationRouter.get(
         ? 'Stockage médias éphémère sans disque persistant ' +
           '(B04) : ne pas collecter de vraies pièces avant ' +
           'stockage persistant sécurisé ' +
-          '(IDENTITY_DOCS_ENABLED=0 pour couper l’upload).'
+          '(retirer IDENTITY_DOCS_ENABLED=1 pour couper l’upload).'
         : null,
       requests: rows.map((row) => ({
         customer_id: row.id,
@@ -314,7 +330,7 @@ adminIdentityVerificationRouter.post(
         ok: false, error: outcome.error,
       });
     }
-    await deleteIdentityImage(null, outcome.imageKey);
+    await deleteIdentityImage(outcome.imageKey);
     await logAdminEvent(req, 'identity_verification_decision', {
       customer_id: customerId,
       decision,
@@ -370,7 +386,7 @@ adminIdentityVerificationRouter.post(
         ok: false, error: outcome.error,
       });
     }
-    await deleteIdentityImage(null, outcome.imageKey);
+    await deleteIdentityImage(outcome.imageKey);
     await logAdminEvent(req, 'identity_verification_manual', {
       customer_id: customerId,
       document_type: documentType || null,

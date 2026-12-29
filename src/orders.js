@@ -68,6 +68,25 @@ export function validatePaymentMethod(body) {
   return { payment_method: method };
 }
 
+/// LIV-TRIP-02 résiduel : consigne de dépôt du CLIENT, seule
+/// autorisation valable. Enregistrée au checkout (client
+/// authentifié) ou modifiée ensuite par le client authentifié
+/// propriétaire. La déclaration du livreur ne crée jamais cette
+/// autorisation. Renvoie { authorized, instruction } ou { error }.
+export function parseDropoffInstruction(body, mode) {
+  const raw = body?.dropoff_customer_authorized ??
+    body?.leave_at_door ?? false;
+  if (typeof raw !== 'boolean') {
+    return { error: 'dropoff_instruction_invalid' };
+  }
+  const instruction = String(body?.dropoff_instruction || '')
+    .trim().slice(0, 500) || null;
+  if (mode !== 'livraison') {
+    return { authorized: false, instruction: null };
+  }
+  return { authorized: raw, instruction: raw ? instruction : null };
+}
+
 // --- Idempotence création de commande (audit 2026-12-27) ---
 // Le client peut envoyer `Idempotency-Key` (en-tête) ou
 // `idempotency_key` (corps) : un double tap / une reprise réseau
@@ -123,6 +142,10 @@ export function orderPayloadHash(body) {
     country: canonicalText(body?.country),
     phone: canonicalText(body?.phone)?.replace(/\D/g, '') ?? null,
     note: canonicalText(body?.note),
+    dropoff_customer_authorized:
+      body?.dropoff_customer_authorized === true ||
+      body?.leave_at_door === true,
+    dropoff_instruction: canonicalText(body?.dropoff_instruction),
     tip_cents: canonicalNumber(body?.tip_cents ?? 0),
     latitude: canonicalNumber(body?.latitude),
     longitude: canonicalNumber(body?.longitude),
@@ -228,6 +251,10 @@ export function validateOrderBounds(body) {
   }
   if (String(body.note || '').trim().length > ORDER_LIMITS.maxNoteLength) {
     return 'note_too_long';
+  }
+  if (String(body.dropoff_instruction || '').trim().length >
+      ORDER_LIMITS.maxNoteLength) {
+    return 'dropoff_instruction_too_long';
   }
   const phoneDigits = String(body.phone || '').replace(/\D/g, '');
   if (phoneDigits && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
@@ -533,6 +560,12 @@ function publicOrder(
     country: row.country ?? 'Canada',
     phone: row.phone,
     note: row.note,
+    dropoff_customer_authorized:
+      row.dropoff_customer_authorized === true,
+    dropoff_instruction: row.dropoff_instruction ?? null,
+    dropoff_instruction_at: row.dropoff_instruction_at ?? null,
+    dropoff_instruction_source:
+      row.dropoff_instruction_source ?? null,
     delivery_fee_cents: row.delivery_fee_cents,
     service_fee_cents: row.service_fee_cents,
     tip_cents: row.tip_cents,
@@ -610,6 +643,10 @@ export function publicCourierRequestOrder(row) {
       : null,
     phone: null,
     note: null,
+    dropoff_customer_authorized: false,
+    dropoff_instruction: null,
+    dropoff_instruction_at: null,
+    dropoff_instruction_source: null,
     delivery_latitude: null,
     delivery_longitude: null,
     dropoff_photo_url: null,
@@ -946,6 +983,8 @@ async function prepareCheckout(body, customer) {
   }
   const payment = validatePaymentMethod(body);
   if (payment.error) return { error: payment.error, status: 400 };
+  const dropoff = parseDropoffInstruction(body, mode);
+  if (dropoff.error) return { error: dropoff.error, status: 400 };
   // Décision Riad 2026-12-28 20 h 34 : comptant ET débit
   // Interac à la livraison réservés aux clients vérifiés par
   // pièce d'identité (passeport ou permis). Non vérifié : aucun
@@ -1195,7 +1234,7 @@ async function prepareCheckout(body, customer) {
     total_cents: total,
   };
   return {
-    mode, payment, postal_code, zone, lines, merchant, merchantId,
+    mode, payment, dropoff, postal_code, zone, lines, merchant, merchantId,
     itemsTotal, finance, taxes, deposit, total, snapshot, pricing,
     deliveryLat, deliveryLng, distanceMeters, distanceSource, tip,
   };
@@ -1298,7 +1337,7 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, rateLimit({ m
     return res.status(status).json({ ok: false, error, ...extra });
   }
   const {
-    mode, payment, postal_code, zone, lines, merchant, merchantId,
+    mode, payment, dropoff, postal_code, zone, lines, merchant, merchantId,
     finance, taxes, deposit, total, snapshot,
     deliveryLat, deliveryLng, distanceMeters, distanceSource, tip,
   } = prepared;
@@ -1366,12 +1405,14 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, rateLimit({ m
           merchant_net_cents, platform_gross_cents,
           distance_meters, distance_source, distance_is_estimate,
           finance_snapshot,
+          dropoff_customer_authorized, dropoff_instruction,
+          dropoff_instruction_at, dropoff_instruction_source,
           created_at, updated_at, order_day)
        VALUES ($1, $2, 'recue', $3, $4, $5, $6, $7, $8, $9, $10,
                $11, $12, $13, $14, $15, $15, $16, $17, $18, $19,
                $20, $21, $22, $23, $24, $26, $27, $28, $29, $30, $31,
                $32, $33, $34, $35, $36, $37, $38, $39, $40, $41,
-               $42::jsonb, $25, $25, $43)
+               $42::jsonb, $44, $45, $46, $47, $25, $25, $43)
        RETURNING *`,
       req.customer.id, mode,
       String(body.address || '').trim() || null,
@@ -1394,6 +1435,9 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, rateLimit({ m
       finance.courier_guaranteed_cents, finance.merchant_net_cents,
       finance.platform_gross_cents, distanceMeters, distanceSource,
       snapshot.distance_is_estimate, JSON.stringify(snapshot), orderDay,
+      dropoff.authorized, dropoff.instruction,
+      dropoff.authorized ? now : null,
+      dropoff.authorized ? 'checkout' : null,
     );
     const created = result.rows[0];
     for (const l of lines) {
@@ -1465,6 +1509,58 @@ ordersRouter.post('/orders', requireAuth, requireVerifiedCustomer, rateLimit({ m
   kickOutboxWorker();
   return res.status(201).json({ ok: true, order: full });
 });
+
+// PATCH /api/orders/:id/dropoff-instruction — consigne de
+// dépôt modifiée par le client authentifié propriétaire
+// (LIV-TRIP-02 résiduel). Commande close = 409. Ni le livreur,
+// ni le commerce, ni l'admin ne peuvent créer cette autorisation.
+ordersRouter.patch(
+  '/orders/:id/dropoff-instruction',
+  requireAuth, requireVerifiedCustomer, rateLimit({ max: 60 }),
+  async (req, res) => {
+    const id = Number(req.params.id);
+    const parsed = parseDropoffInstruction(req.body || {}, 'livraison');
+    if (parsed.error) {
+      return res.status(400).json({ ok: false, error: parsed.error });
+    }
+    if (String(req.body?.dropoff_instruction || '').trim().length >
+        ORDER_LIMITS.maxNoteLength) {
+      return res.status(400).json({
+        ok: false, error: 'dropoff_instruction_too_long',
+      });
+    }
+    const now = new Date().toISOString();
+    const updated = await run(
+      `UPDATE orders SET
+         dropoff_customer_authorized = $1,
+         dropoff_instruction = $2,
+         dropoff_instruction_at = $3,
+         dropoff_instruction_source = $4,
+         updated_at = $7
+       WHERE id = $5 AND customer_id = $6 AND mode = 'livraison'
+         AND status NOT IN ('terminee', 'annulee')
+       RETURNING id`,
+      parsed.authorized, parsed.instruction,
+      parsed.authorized ? now : null,
+      parsed.authorized ? 'customer_update' : null,
+      id, req.customer.id, now,
+    );
+    if (updated.rows.length === 0) {
+      const existing = await get(
+        'SELECT status, mode FROM orders WHERE id = $1 AND customer_id = $2',
+        id, req.customer.id,
+      );
+      if (!existing) {
+        return res.status(404).json({ ok: false, error: 'order_not_found' });
+      }
+      return res.status(409).json({ ok: false, error: 'order_closed' });
+    }
+    const full = await loadOrderWithItems(id, {
+      includeHandoverCode: true, includeCommission: true,
+    });
+    return res.json({ ok: true, order: full });
+  },
+);
 
 // GET /api/orders/mine — commandes du client connecté.
 ordersRouter.get('/orders/mine', requireAuth, requireVerifiedCustomer, async (req, res) => {

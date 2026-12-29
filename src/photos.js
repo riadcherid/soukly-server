@@ -74,11 +74,14 @@ export function isValidPrivateSignature(key, exp, sig, now = Date.now()) {
 /// preuve) vérifient ensuite la propriété en base.
 export async function registerUploadedFile({
   imageKey, ownerType, ownerId = null, purpose, orderId = null,
-  visibility = 'public',
+  visibility = 'public', db = null, strict = false,
 }) {
-  if (!imageKey) return;
+  if (!imageKey) {
+    if (strict) throw new Error('uploaded_file_key_required');
+    return;
+  }
   try {
-    await run(
+    await (db?.run || run)(
       `INSERT INTO uploaded_files
          (image_key, owner_type, owner_id, purpose, order_id, visibility, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -90,8 +93,67 @@ export async function registerUploadedFile({
       new Date().toISOString(),
     );
   } catch (err) {
+    // ID-PRIV-01 : usages sensibles (pièce d'identité) en mode
+    // strict — l'erreur remonte, jamais avalée en faux succès.
+    if (strict) throw err;
     console.error('[photos] métadonnées upload :', err.message);
   }
+}
+
+/// ID-PRIV-01 : suppression d'un fichier sensible. D'abord la
+/// métadonnée passe privée + deletion_pending (la route images
+/// refuse alors tout service sans signature, et l'orphelin sans
+/// métadonnée n'est jamais servi non plus), puis suppression
+/// disque ; échec disque = quarantaine par renommage hors
+/// extension image (inaccessible par la route) + métadonnée
+/// conservée pour retry. La métadonnée n'est effacée qu'après
+/// suppression disque confirmée. Renvoie true si tout est effacé.
+export async function deleteSensitiveUploadedFile(imageKey, {
+  db = null, dir = UPLOAD_DIR,
+} = {}) {
+  if (!imageKey) return true;
+  const key = String(imageKey);
+  const query = db?.run || run;
+  await query(
+    `UPDATE uploaded_files
+        SET visibility = 'private', deletion_pending = TRUE,
+            deletion_requested_at = COALESCE(deletion_requested_at, $2)
+      WHERE image_key = $1`,
+    key, new Date().toISOString(),
+  );
+  const filePath = path.resolve(dir, key);
+  if (!filePath.startsWith(path.resolve(dir) + path.sep)) return false;
+  try {
+    await fs.promises.unlink(filePath);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      // Quarantaine inaccessible : renommage hors du motif servi.
+      const quarantined = `${filePath}.quarantined`;
+      try {
+        await fs.promises.rename(filePath, quarantined);
+        await fs.promises.unlink(quarantined);
+      } catch {
+        return false; // deletion_pending conservé pour retry
+      }
+    }
+  }
+  await query('DELETE FROM uploaded_files WHERE image_key = $1', key);
+  return true;
+}
+
+/// Retry des suppressions sensibles en attente (quarantaine).
+/// Appelé au démarrage et avant la file admin identité.
+export async function retryPendingSensitiveDeletions() {
+  const { all } = await import('./db.js');
+  const rows = await all(
+    `SELECT image_key FROM uploaded_files
+      WHERE deletion_pending = TRUE LIMIT 100`,
+  );
+  let done = 0;
+  for (const row of rows) {
+    if (await deleteSensitiveUploadedFile(row.image_key)) done += 1;
+  }
+  return { pending: rows.length, done };
 }
 
 /// Supprime le fichier d'une photo uploadée (suppression de la
@@ -315,28 +377,49 @@ imagesRouter.get('/:key', async (req, res) => {
   if (!fs.existsSync(filePath)) {
     return res.status(404).json({ ok: false, error: 'image_not_found' });
   }
-  // S04 : fichier privé (preuve de livraison) = signature courte
-  // durée obligatoire, aucun cache public. La référence dans
-  // orders.dropoff_photo_key protège aussi les anciennes preuves
-  // uploadées avant la table de métadonnées.
+  // ID-PRIV-01 fail-closed : un fichier n'est servi que si une
+  // métadonnée uploaded_files l'autorise, ou une référence
+  // publique connue (produit, photo de profil, commerce, avis
+  // publié). Orphelin sans métadonnée ni référence = 404,
+  // jamais servi. Pièce d'identité et preuve de dépôt = privées,
+  // signature courte obligatoire, même sans métadonnée.
+  // Suppression en attente (quarantaine) = jamais servie.
   let isPrivate = false;
   try {
     const meta = await get(
-      'SELECT visibility FROM uploaded_files WHERE image_key = $1', key,
+      `SELECT visibility, purpose, deletion_pending
+         FROM uploaded_files WHERE image_key = $1`, key,
     );
-    if (meta?.visibility === 'private') isPrivate = true;
-    if (!isPrivate) {
-      const proof = await get(
-        'SELECT id FROM orders WHERE dropoff_photo_key = $1 LIMIT 1', key,
+    if (meta?.deletion_pending) {
+      return res.status(404).json({ ok: false, error: 'image_not_found' });
+    }
+    if (meta) {
+      isPrivate = meta.visibility === 'private' ||
+        meta.purpose === 'identity_document' ||
+        meta.purpose === 'dropoff_proof';
+    } else {
+      const sensitive = await get(
+        `SELECT 1 AS found FROM orders WHERE dropoff_photo_key = $1
+         UNION ALL
+         SELECT 1 FROM customers WHERE identity_image_key = $1
+         LIMIT 1`, key,
       );
-      if (proof) isPrivate = true;
-      if (!isPrivate) {
-        // Pièce d'identité : privée même si la métadonnée manque.
-        const identityDoc = await get(
-          'SELECT id FROM customers WHERE identity_image_key = $1 LIMIT 1',
-          key,
-        ).catch(() => null);
-        if (identityDoc) isPrivate = true;
+      if (sensitive) {
+        isPrivate = true;
+      } else {
+        const publicRef = await get(
+          `SELECT 1 AS found FROM products WHERE image_key = $1
+           UNION ALL SELECT 1 FROM customers WHERE photo_key = $1
+           UNION ALL SELECT 1 FROM couriers WHERE photo_key = $1
+           UNION ALL SELECT 1 FROM reviews
+             WHERE photos @> to_jsonb($1::text) AND moderation_status = 'visible'
+           LIMIT 1`, key,
+        );
+        if (!publicRef) {
+          return res.status(404).json({
+            ok: false, error: 'image_not_found',
+          });
+        }
       }
     }
   } catch {

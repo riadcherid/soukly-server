@@ -1554,3 +1554,22 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS idx_customers_identity_status
   ON customers (identity_verification_status, id);
+
+-- ID-PRIV-01 + LIV-TRIP-02 résiduel (revue ChatGPT 0.9.4,
+-- 2026-12-28) : suppression de pièce en quarantaine traçable
+-- (métadonnée privée conservée jusqu'à suppression disque
+-- confirmée, jamais d'orphelin public) ; consigne de dépôt
+-- enregistrée par le CLIENT (checkout ou modification
+-- authentifiée), la seule déclaration du livreur ne suffit plus.
+ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
+  deletion_pending BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
+  deletion_requested_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS
+  dropoff_customer_authorized BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS
+  dropoff_instruction TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS
+  dropoff_instruction_at TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS
+  dropoff_instruction_source TEXT;

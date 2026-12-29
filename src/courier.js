@@ -735,9 +735,20 @@ courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, re
   if (!order.picked_up_at) {
     return res.status(409).json({ ok: false, error: 'pickup_not_confirmed' });
   }
-  // LIV-01 : attestation explicite d'autorisation du client.
-  if (req.body?.dropoff_authorized !== true) {
-    return res.status(409).json({ ok: false, error: 'dropoff_not_authorized' });
+  // LIV-TRIP-02 résiduel : seule la consigne CLIENT enregistrée
+  // (checkout ou modification authentifiée) autorise le dépôt.
+  // La déclaration dropoff_authorized du livreur est ignorée :
+  // elle ne crée jamais l'autorisation.
+  if (order.dropoff_customer_authorized !== true) {
+    return res.status(409).json({
+      ok: false,
+      error: 'dropoff_not_authorized',
+      message: 'Dépôt refusé : le client n’a pas enregistré de ' +
+        'consigne autorisant le dépôt devant la porte. Remettez ' +
+        'la commande en main propre avec le code, ou créez un ' +
+        'incident SAV.',
+      incident_available: true,
+    });
   }
   // LIV-TRIP-02 — décision de Riad (2026-12-28) : « Dépôt
   // interdit si paiement dû ». Aucune exception support : tant
@@ -761,7 +772,7 @@ courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, re
     const finished = await finalizeDelivery(order, {
       viaDropoff: true, courierId: req.courier.id,
       amountCollectedCents: collected.amount_collected_cents,
-      dropoffAuthorized: true,
+      dropoffAuthorized: order.dropoff_customer_authorized === true,
     });
     return res.json({ ok: true, order: finished });
   } catch (err) {

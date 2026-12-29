@@ -649,9 +649,20 @@ test('intégration B02/B04 HTTP + base jetable',
       const dropoffStill = await get(
         'SELECT status FROM orders WHERE id = $1', dropoffOrder.id);
       assert.equal(dropoffStill.status, 'en_livraison');
+      // Déclaration livreur seule insuffisante (LIV-TRIP-02 résiduel).
       res = await call('POST',
         `/courier/deliveries/${dropoffOrder.id}/confirm-dropoff`,
         { dropoff_authorized: true }, courierToken(courier1));
+      assert.equal(res.status, 409);
+      assert.equal(res.data.error, 'dropoff_not_authorized');
+      await run(
+        `UPDATE orders SET dropoff_customer_authorized = TRUE,
+           dropoff_instruction = 'Devant la porte',
+           dropoff_instruction_source = 'checkout' WHERE id = $1`,
+        dropoffOrder.id);
+      res = await call('POST',
+        `/courier/deliveries/${dropoffOrder.id}/confirm-dropoff`,
+        {}, courierToken(courier1));
       assert.equal(res.status, 200, JSON.stringify(res.data));
       assert.equal(res.data.order.status, 'terminee');
       // LIV-TRIP-02 : dépôt seulement paiement réglé (collected).

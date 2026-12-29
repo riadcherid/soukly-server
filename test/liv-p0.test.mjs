@@ -300,8 +300,12 @@ test('intégration LIV P0 HTTP + base jetable',
       assert.equal(res.status, 200); // idempotent
 
       // --- LIV-TRIP-02 : dépôt interdit si paiement dû.
+      // Consigne client enregistrée (sinon dropoff_not_authorized
+      // avant le contrôle paiement).
       await run(
-        "UPDATE orders SET dropoff_photo_key = 'preuve.jpg' WHERE id = $1",
+        `UPDATE orders SET dropoff_photo_key = 'preuve.jpg',
+           dropoff_customer_authorized = TRUE,
+           dropoff_instruction_source = 'checkout' WHERE id = $1`,
         trip.id);
       res = await call('POST',
         `/courier/deliveries/${trip.id}/confirm-dropoff`,
@@ -405,6 +409,13 @@ test('intégration LIV P0 HTTP + base jetable',
           });
         return { status: r.status, data: await r.json() };
       };
+      // ID-PRIV-01 : upload fermé par défaut (fail-closed).
+      delete process.env.IDENTITY_DOCS_ENABLED;
+      res = await uploadIdentity(customerToken, true);
+      assert.equal(res.status, 503, JSON.stringify(res.data));
+      assert.equal(res.data.error, 'identity_docs_disabled');
+      assert.match(res.data.message, /comptant et le débit/);
+      process.env.IDENTITY_DOCS_ENABLED = '1';
       res = await uploadIdentity(customerToken, false);
       assert.equal(res.status, 400);
       assert.equal(res.data.error, 'identity_consent_required');
