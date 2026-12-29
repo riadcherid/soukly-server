@@ -48,6 +48,10 @@ import {
   sessionVersionMatches,
 } from './verification.js';
 import { createPersistentRateLimiter, rateLimit } from './rate-limit.js';
+import {
+  assertCourierCapacity,
+  lockEligibleCourier,
+} from './courier-assignment.js';
 
 const JWT_EXPIRES_IN = '30d';
 // 12 caractères minimum (auth v22) pour les nouvelles inscriptions.
@@ -290,19 +294,13 @@ courierRouter.post(
     const now = new Date().toISOString();
     try {
       await transaction(async (db) => {
-        // Verrou livreur : sérialise ses acceptations concurrentes
-        // pour que le plafond soit exact.
-        await db.get('SELECT id FROM couriers WHERE id = $1 FOR UPDATE',
-          req.courier.id);
-        const active = await db.get(
-          `SELECT COUNT(*)::int AS n FROM orders
-            WHERE courier_id = $1 AND mode = 'livraison'
-              AND status IN ('en_preparation', 'prete', 'en_livraison')`,
-          req.courier.id,
-        );
-        if (active.n >= maxOrders) {
-          throw orderError(409, 'batching_max_orders');
-        }
+        // LIV-OFFER-02 : verrou + éligibilité dure + plafond
+        // (actives + offres proposées) sous verrou, comme tous
+        // les chemins d'attribution.
+        await lockEligibleCourier(db, req.courier.id);
+        await assertCourierCapacity(db, req.courier.id, {
+          maxOrders, nowIso: now,
+        });
         const result = await db.run(
           `UPDATE orders SET courier_id = $1, updated_at = $2
            WHERE id = $3
@@ -348,10 +346,11 @@ courierRouter.post(
   },
 );
 
-// POST /api/courier/deliveries/{id}/start — démarrer la livraison :
-// la commande passe en « en_livraison » (livreur en route) et
-// l'envoi de la position GPS peut commencer. Départ autorisé depuis
-// « en_preparation » ou « prete » (la collecte est faite ou en cours).
+// POST /api/courier/deliveries/{id}/start — démarrer le trajet :
+// la commande passe en « en_livraison », étape
+// « en_route_commerce » (LIV-TRIP-03), et l'envoi de la position
+// GPS peut commencer. Départ autorisé depuis « en_preparation »
+// ou « prete ». Ne pose JAMAIS picked_up_at.
 courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCourierBusiness, async (req, res) => {
   const id = Number(req.params.id);
   const order = await loadAssignedOrder(id, req.courier.id);
@@ -370,14 +369,13 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
   // clôture ou d'un changement de livreur, une seule gagne.
   const started = await transaction(async (db) => {
     const result = await db.run(
-      // LIV-01 : picked_up_at = ramassage réel. Départ depuis
-      // « prete » = marchandise en main ; départ anticipé depuis
-      // « en_preparation » (le livreur se rend au commerce) ne le
-      // pose pas — POST /picked-up le posera au ramassage.
+      // LIV-TRIP-03 : démarrer = en route vers le commerce,
+      // même depuis « prete » (le livreur peut être seulement en
+      // chemin). picked_up_at n'est posé qu'au ramassage réel
+      // confirmé (POST /picked-up) ; étape distincte suivie par
+      // courier_trip_stage.
       `UPDATE orders SET status = 'en_livraison', updated_at = $1,
-         picked_up_at = CASE WHEN status = 'prete'
-                             THEN COALESCE(picked_up_at, $1)
-                             ELSE picked_up_at END
+         courier_trip_stage = 'en_route_commerce'
        WHERE id = $2 AND courier_id = $3 AND mode = 'livraison'
          AND status IN ('en_preparation', 'prete')
        RETURNING *`,
@@ -411,13 +409,15 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
 // POST /api/courier/deliveries/{id}/picked-up — ramassage réel
 // confirmé par le livreur (LIV-01) : pose picked_up_at une
 // seule fois, seulement en livraison et assigné à lui.
-// Idempotent si déjà posé. Départ depuis « prete » le pose déjà.
+// Idempotent si déjà posé. Étape -> « ramassage_confirme » ;
+// POST /depart passe ensuite à « en_livraison » (vers le client).
 courierRouter.post('/courier/deliveries/:id/picked-up', requireCourier, requireCourierBusiness, async (req, res) => {
   const id = Number(req.params.id);
   const now = new Date().toISOString();
   const updated = await transaction(async (db) => {
     const result = await db.run(
-      `UPDATE orders SET picked_up_at = $1, updated_at = $1
+      `UPDATE orders SET picked_up_at = $1, updated_at = $1,
+         courier_trip_stage = 'ramassage_confirme'
        WHERE id = $2 AND courier_id = $3 AND status = 'en_livraison'
          AND picked_up_at IS NULL
        RETURNING *`,
@@ -441,6 +441,48 @@ courierRouter.post('/courier/deliveries/:id/picked-up', requireCourier, requireC
       ok: false,
       error: isClosedOrderStatus(order.status)
         ? 'order_closed' : 'order_not_in_delivery',
+    });
+  }
+  return res.json({ ok: true, order: await loadOrderWithItems(id) });
+});
+
+// POST /api/courier/deliveries/{id}/depart — quitter le commerce
+// vers le client (LIV-TRIP-03) : exige le ramassage confirmé,
+// étape « ramassage_confirme » -> « en_livraison ». Idempotent.
+courierRouter.post('/courier/deliveries/:id/depart', requireCourier, requireCourierBusiness, async (req, res) => {
+  const id = Number(req.params.id);
+  const now = new Date().toISOString();
+  const updated = await transaction(async (db) => {
+    const result = await db.run(
+      `UPDATE orders SET courier_trip_stage = 'en_livraison',
+         updated_at = $1
+       WHERE id = $2 AND courier_id = $3 AND status = 'en_livraison'
+         AND picked_up_at IS NOT NULL
+         AND courier_trip_stage = 'ramassage_confirme'
+       RETURNING *`,
+      now, id, req.courier.id,
+    );
+    if (result.rows.length === 0) return null;
+    await recordOrderEvent(db, {
+      orderId: id, eventType: 'departed_to_customer',
+      fromStatus: 'en_livraison', toStatus: 'en_livraison',
+      actorType: 'courier', actorId: req.courier.id,
+    });
+    return result.rows[0];
+  });
+  if (!updated) {
+    const order = await loadAssignedOrder(id, req.courier.id);
+    if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
+    if (order.status === 'en_livraison' && order.picked_up_at &&
+        order.courier_trip_stage === 'en_livraison') {
+      return res.json({ ok: true, order: await loadOrderWithItems(id) });
+    }
+    return res.status(409).json({
+      ok: false,
+      error: isClosedOrderStatus(order.status)
+        ? 'order_closed'
+        : (!order.picked_up_at ? 'pickup_not_confirmed'
+          : 'order_not_in_delivery'),
     });
   }
   return res.json({ ok: true, order: await loadOrderWithItems(id) });
@@ -487,6 +529,17 @@ courierRouter.post('/courier/deliveries/:id/position', requireCourier, requireCo
     .catch(() => {});
   return res.json({ ok: true, position: { lat, lng, updated_at: now } });
 });
+
+/// LIV-TRIP-02 (décision Riad 2026-12-28 : « Dépôt interdit si
+/// paiement dû ») : reste dû à la livraison après encaissements
+/// déjà journalisés + montant déclaré maintenant. 0 = rien dû
+/// (payé/enregistré), >0 = dépôt interdit, sans exception.
+export function dropoffPaymentDueCents(order, declaredCents = null) {
+  const due = order.final_total_cents ?? order.total_cents ?? 0;
+  const collected = (order.amount_collected_cents || 0) +
+    Math.max(0, declaredCents || 0);
+  return Math.max(0, due - collected);
+}
 
 // Terminer une livraison : la commande passe en « terminee » (le
 // total final est fixé), le partage de position s'arrête et le reçu
@@ -570,6 +623,10 @@ courierRouter.post('/courier/deliveries/:id/confirm', requireCourier, requireCou
   if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
   if (order.status !== 'en_livraison') {
     return res.status(409).json({ ok: false, error: 'order_not_in_delivery' });
+  }
+  // LIV-TRIP-03 : pas de remise avant ramassage réel confirmé.
+  if (!order.picked_up_at) {
+    return res.status(409).json({ ok: false, error: 'pickup_not_confirmed' });
   }
   if (code !== order.handover_code) {
     const attempt = await handoverAttempts.check(`${req.courier.id}:${id}`);
@@ -670,13 +727,31 @@ courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, re
   if (collected.error) {
     return res.status(400).json({ ok: false, error: collected.error });
   }
-  // LIV-01 garde-fous dépôt : le livreur atteste explicitement
-  // que le client a autorisé le dépôt (instruction/note), et un
-  // paiement encore dû sans encaissement déclaré bloque sauf
-  // autorisation explicite — l'écart reste alors journalisé
-  // (payment_status pending/partial + événement), jamais « payé ».
+  // LIV-TRIP-03 : pas de dépôt avant ramassage réel confirmé.
+  if (!order.picked_up_at) {
+    return res.status(409).json({ ok: false, error: 'pickup_not_confirmed' });
+  }
+  // LIV-01 : attestation explicite d'autorisation du client.
   if (req.body?.dropoff_authorized !== true) {
     return res.status(409).json({ ok: false, error: 'dropoff_not_authorized' });
+  }
+  // LIV-TRIP-02 — décision de Riad (2026-12-28) : « Dépôt
+  // interdit si paiement dû ». Aucune exception support : tant
+  // qu'il reste un montant à encaisser à la livraison, le dépôt
+  // est bloqué ; retour de la commande / incident SAV. Jamais
+  // de « payé » fictif.
+  const dueCents = dropoffPaymentDueCents(
+    order, collected.amount_collected_cents);
+  if (dueCents > 0) {
+    return res.status(409).json({
+      ok: false,
+      error: 'dropoff_payment_due',
+      amount_due_cents: dueCents,
+      message: 'Dépôt interdit : un paiement est encore dû à la ' +
+        'livraison. Remettez la commande en main propre contre ' +
+        'paiement, ou rapportez-la et créez un incident SAV.',
+      incident_available: true,
+    });
   }
   try {
     const finished = await finalizeDelivery(order, {
@@ -691,4 +766,66 @@ courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, re
     }
     throw err;
   }
+});
+
+// POST /api/courier/deliveries/{id}/incident — incident SAV
+// livreur (LIV-TRIP-02 : dépôt bloqué paiement dû, client
+// absent, retour de commande…). Ticket support lié à SA
+// commande assignée, dédupliqué tant qu'un ticket ouvert du
+// même livreur existe pour cette commande. Aucune action
+// financière : le SAV décide, jamais d'exception de dépôt.
+courierRouter.post('/courier/deliveries/:id/incident', requireCourier, requireCourierBusiness, rateLimit({ max: 30 }), async (req, res) => {
+  const id = Number(req.params.id);
+  const order = await loadAssignedOrder(id, req.courier.id);
+  if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
+  if (isClosedOrderStatus(order.status)) {
+    return res.status(409).json({ ok: false, error: 'order_closed' });
+  }
+  const message = String(req.body?.message || '').trim().slice(0, 2000);
+  const dueCents = dropoffPaymentDueCents(order);
+  const subject = 'Incident livraison — commande ' + id;
+  const body = message.length >= 10 ? message
+    : 'Incident signalé par le livreur pendant la livraison' +
+      (dueCents > 0
+        ? ' : paiement encore dû à la livraison, dépôt interdit ' +
+          '(décision Soukly), retour/incident SAV demandé.'
+        : '.');
+  const now = new Date().toISOString();
+  const ticket = await transaction(async (db) => {
+    await db.get('SELECT id FROM orders WHERE id = $1 FOR UPDATE', id);
+    const existing = await db.get(
+      `SELECT * FROM support_tickets
+        WHERE order_id = $1 AND courier_id = $2
+          AND status IN ('open', 'in_progress')
+        ORDER BY id LIMIT 1`,
+      id, req.courier.id,
+    );
+    if (existing) return { row: existing, created: false };
+    const inserted = await db.run(
+      `INSERT INTO support_tickets
+         (customer_id, courier_id, order_id, category, subject,
+          message, status, created_at, updated_at)
+       VALUES ($1, $2, $3, 'livraison', $4, $5, 'open', $6, $6)
+       RETURNING *`,
+      order.customer_id ?? null, req.courier.id, id, subject, body, now,
+    );
+    await recordOrderEvent(db, {
+      orderId: id, eventType: 'courier_incident',
+      fromStatus: order.status, toStatus: order.status,
+      actorType: 'courier', actorId: req.courier.id,
+      metadata: { ticket_id: inserted.rows[0].id },
+    });
+    return { row: inserted.rows[0], created: true };
+  });
+  return res.status(ticket.created ? 201 : 200).json({
+    ok: true,
+    incident: {
+      id: ticket.row.id,
+      order_id: ticket.row.order_id,
+      category: ticket.row.category,
+      subject: ticket.row.subject,
+      status: ticket.row.status,
+      created_at: ticket.row.created_at,
+    },
+  });
 });

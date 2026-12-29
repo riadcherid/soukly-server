@@ -221,9 +221,10 @@ test('finance intégration : devis, checkout, journal, admin, relevés', {
   )).rows[0];
   const customer = (await run(
     `INSERT INTO customers (name, phone, email, password_hash, created_at,
-       email_verified_at, phone_verified_at, account_status)
+       email_verified_at, phone_verified_at, account_status,
+       identity_verification_status)
      VALUES ('Cliente Finance', '5145550111', 'cliente@test.ca', 'x',
-       $1, $1, $1, 'active') RETURNING *`,
+       $1, $1, $1, 'active', 'verified') RETURNING *`,
     nowIso,
   )).rows[0];
 

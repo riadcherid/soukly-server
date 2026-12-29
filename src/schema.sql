@@ -1474,3 +1474,83 @@ CREATE INDEX IF NOT EXISTS idx_notification_outbox_due
 -- un crash entre réservation et envoi laisse une réservation
 -- périmée reprenable par le worker, pas un reçu faussement envoyé.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS receipt_email_claimed_at TEXT;
+
+-- =====================================================================
+-- LIV P0 revue ChatGPT 0.9.2 (2026-12-28) : LIV-OFFER-02,
+-- LIV-TRIP-03, LIV-TRIP-02. Additif et idempotent.
+-- =====================================================================
+INSERT INTO schema_migrations (key, applied_at)
+VALUES ('0003-liv-offer02-trip03-trip02', now()::text)
+ON CONFLICT (key) DO NOTHING;
+
+-- LIV-TRIP-03 : étape de trajet distincte du statut commande.
+-- en_route_commerce (démarré, pas encore ramassé),
+-- ramassage_confirme (picked_up_at posé), en_livraison (vers le
+-- client). NULL = pas encore démarré / anciennes commandes.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_trip_stage TEXT;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'orders_courier_trip_stage_check') THEN
+    ALTER TABLE orders ADD CONSTRAINT orders_courier_trip_stage_check
+      CHECK (courier_trip_stage IS NULL OR courier_trip_stage IN
+        ('en_route_commerce', 'ramassage_confirme', 'en_livraison'));
+  END IF;
+END $$;
+-- Rétro-remplissage honnête : en livraison avec ramassage prouvé
+-- = en_livraison ; sans ramassage = en_route_commerce.
+UPDATE orders SET courier_trip_stage = 'en_livraison'
+ WHERE status = 'en_livraison' AND picked_up_at IS NOT NULL
+   AND courier_trip_stage IS NULL;
+UPDATE orders SET courier_trip_stage = 'en_route_commerce'
+ WHERE status = 'en_livraison' AND picked_up_at IS NULL
+   AND courier_trip_stage IS NULL;
+
+-- LIV-TRIP-02 : incident SAV créé par le livreur (dépôt bloqué
+-- paiement dû, décision Riad 2026-12-28). Ticket lié au livreur
+-- et à la commande ; customer_id devient nullable (commandes
+-- manuelles sans compte client).
+ALTER TABLE support_tickets
+  ADD COLUMN IF NOT EXISTS courier_id INTEGER
+  REFERENCES couriers(id) ON DELETE SET NULL;
+ALTER TABLE support_tickets ALTER COLUMN customer_id DROP NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_support_tickets_courier
+  ON support_tickets (courier_id, id DESC);
+
+-- Paiement comptant et débit réservés aux clients vérifiés par pièce
+-- d'identité (décision Riad 2026-12-28). Minimisation Loi 25 :
+-- aucun numéro de pièce stocké ; image privée supprimée après
+-- décision, seuls statut/type/dates/admin/motif subsistent.
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_verification_status TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_document_type TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_image_key TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_consent_at TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_submitted_at TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_decided_at TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_decided_by TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS
+  identity_refusal_reason TEXT;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'customers_identity_status_check') THEN
+    ALTER TABLE customers ADD CONSTRAINT customers_identity_status_check
+      CHECK (identity_verification_status IN
+        ('none', 'pending', 'verified', 'refused'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'customers_identity_doc_check') THEN
+    ALTER TABLE customers ADD CONSTRAINT customers_identity_doc_check
+      CHECK (identity_document_type IS NULL OR identity_document_type IN
+        ('passport', 'driver_license'));
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_customers_identity_status
+  ON customers (identity_verification_status, id);

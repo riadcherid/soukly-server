@@ -9,6 +9,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+// I01 déterministe : pas de worker outbox en arrière-plan pendant
+// ce test (livraison manuelle via processOutboxOnce), sinon il
+// réclame l'événement avant le traitement manuel (course).
+process.env.NODE_ENV = 'test';
+process.env.OUTBOX_DISABLED = '1';
+
 process.env.JWT_SECRET =
   process.env.JWT_SECRET || 'test-secret-p1-local-only-0123456789';
 process.env.ADMIN_TOKEN =
@@ -341,8 +347,9 @@ test('intégration P1 HTTP + base jetable',
     const mkCustomer = async (n) => (await run(
       `INSERT INTO customers (name, phone, email, password_hash,
          created_at, email_verified_at, phone_verified_at,
-         account_status)
-       VALUES ($3, $4, $1, $2, $5, $5, $5, 'active') RETURNING *`,
+         account_status, identity_verification_status)
+       VALUES ($3, $4, $1, $2, $5, $5, $5, 'active', 'verified')
+       RETURNING *`,
       `cliente-p1-${n}-${suffix}@test.ca`, hash, `Cliente ${n}`,
       `514${String(suffix + n).slice(-7)}`, now,
     )).rows[0];

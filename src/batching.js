@@ -14,6 +14,10 @@ import { Router } from 'express';
 import { all, get, run, transaction } from './db.js';
 import { getSetting, logAdminEvent, requireAdmin } from './admin.js';
 import { requireCourier, requireCourierBusiness } from './courier.js';
+import {
+  assertCourierCapacity,
+  lockEligibleCourier,
+} from './courier-assignment.js';
 import { requireAuth, requireVerifiedCustomer } from './auth.js';
 import { loadOrderWithItems, publicCourierRequestOrder } from './orders.js';
 import {
@@ -94,7 +98,10 @@ export function toEngineOrder(row, config) {
     dropoff: row.delivery_latitude != null && row.delivery_longitude != null
       ? { lat: Number(row.delivery_latitude), lng: Number(row.delivery_longitude) }
       : null,
-    picked_up: row.status === 'en_livraison' || Boolean(row.picked_up_at),
+    // LIV-TRIP-03 : ramassé seulement si confirmé (picked_up_at),
+    // pas dès le départ vers le commerce — ETA/conservation sur
+    // le vrai ramassage.
+    picked_up: Boolean(row.picked_up_at),
     picked_up_at: toMs(row.picked_up_at),
     ready_at: readyAt,
     deadline_at: Number.isFinite(deadlineBase) ? deadlineBase : null,
@@ -278,6 +285,18 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
     let offer = null;
     try {
       offer = await transaction(async (tx) => {
+        // LIV-OFFER-02 : verrou livreur + éligibilité + plafond
+        // (actives + offres proposées) avant de réserver une
+        // capacité par une nouvelle offre. Refus = pas d'offre.
+        try {
+          await lockEligibleCourier(tx, courier.id);
+          await assertCourierCapacity(tx, courier.id, {
+            maxOrders: config.modes[mode].max_orders, nowIso,
+          });
+        } catch (err) {
+          if (err.status) return null;
+          throw err;
+        }
         const locked = await tx.get(
           'SELECT id, courier_id FROM orders WHERE id = $1 FOR UPDATE',
           row.id,
@@ -407,8 +426,16 @@ export async function recordLivePosition(courierId, lat, lng) {
 }
 
 async function assignOrderToCourier(tx, {
-  order, courier, evaluation, mode, via, nowIso,
+  order, courier, evaluation, mode, via, nowIso, excludeOfferId = null,
+  countProposed = true,
 }) {
+  // LIV-OFFER-02 garde centrale : éligibilité dure + plafond 4
+  // sous verrou livreur, sur tout chemin batching/admin, force
+  // incluse. Lève 409 si refusé (transaction annulée).
+  await lockEligibleCourier(tx, courier.id);
+  await assertCourierCapacity(tx, courier.id, {
+    excludeOfferId, countProposed, nowIso,
+  });
   const updated = await tx.run(
     `UPDATE orders SET courier_id = $1, updated_at = $2
      WHERE id = $3 AND courier_id IS NULL AND mode = 'livraison'
@@ -588,6 +615,14 @@ batchingRouter.post(
     let outcome;
     try {
       outcome = await transaction(async (tx) => {
+        // LIV-OFFER-02 : verrou livreur d'abord (ordre constant),
+        // éligibilité dure revérifiée sous verrou.
+        try {
+          await lockEligibleCourier(tx, req.courier.id);
+        } catch (err) {
+          if (err.status) return { status: err.status, error: err.code };
+          throw err;
+        }
         const offer = await tx.get(
           'SELECT * FROM batching_offers WHERE id = $1 FOR UPDATE',
           offerId,
@@ -640,10 +675,17 @@ batchingRouter.post(
           );
           return { status: 409, error: 'batching_constraints', reasons: evaluation.reasons };
         }
-        const assigned = await assignOrderToCourier(tx, {
-          order, courier, evaluation, mode,
-          via: 'offer_accepted', nowIso,
-        });
+        let assigned;
+        try {
+          assigned = await assignOrderToCourier(tx, {
+            order, courier, evaluation, mode,
+            via: 'offer_accepted', nowIso, excludeOfferId: offerId,
+            countProposed: false,
+          });
+        } catch (err) {
+          if (err.status) return { status: err.status, error: err.code };
+          throw err;
+        }
         if (!assigned) return { status: 409, error: 'request_closed' };
         await tx.run(
           `UPDATE batching_offers SET status = 'accepted', decided_at = $1
@@ -872,6 +914,8 @@ adminBatchingRouter.get('/batching/map', async (req, res) => {
 // POST /api/admin/batching/assign — attribution manuelle avec
 // contrôle des contraintes : refusée avec raisons si infaisable,
 // sauf force:true explicite (journalisée, décision admin).
+// LIV-OFFER-02 : force = contraintes de trajet seulement ;
+// éligibilité dure et plafond 4 jamais contournables.
 adminBatchingRouter.post('/batching/assign', async (req, res) => {
   const orderId = Number(req.body?.order_id);
   const courierId = Number(req.body?.courier_id);
@@ -885,6 +929,16 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
   let outcome;
   try {
     outcome = await transaction(async (tx) => {
+      // LIV-OFFER-02 : verrou + éligibilité dure d'abord, jamais
+      // contournable même en force (suspendu/non approuvé/non
+      // vérifié/identité suspendue). Force = trajet seulement.
+      let courierRow;
+      try {
+        courierRow = await lockEligibleCourier(tx, courierId);
+      } catch (err) {
+        if (err.status) return { status: err.status, error: err.code };
+        throw err;
+      }
       const order = await tx.get(
         `${ORDER_SELECT} WHERE o.id = $1 FOR UPDATE OF o`,
         orderId,
@@ -897,12 +951,24 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
       const couriers = await loadEligibleCouriers(tx, config, now);
       let courier = couriers.find((c) => c.id === courierId);
       if (!courier) {
-        const row = await tx.get('SELECT * FROM couriers WHERE id = $1', courierId);
-        if (!row) return { status: 404, error: 'courier_not_found' };
+        // Hard-éligible mais hors liste batching (indisponible ou
+        // position absente/périmée) : sans force = refus ; avec
+        // force, évaluation sur ses VRAIES commandes actives et
+        // sa dernière position connue, jamais une charge vide.
         if (!force) return { status: 409, error: 'courier_not_eligible' };
+        const activeByCourier = await loadActiveOrdersByCourier(tx, config);
+        const activeRows = activeByCourier.get(courierId) || [];
+        const pos = await tx.get(
+          'SELECT lat, lng FROM courier_live_positions WHERE courier_id = $1',
+          courierId,
+        );
         courier = {
-          id: row.id, vehicle_type: row.vehicle_type, position: null,
-          active_orders: [], active_rows: [],
+          id: courierRow.id,
+          vehicle_type: courierRow.vehicle_type,
+          capacity_units: courierRow.capacity_units,
+          position: pos ? { lat: Number(pos.lat), lng: Number(pos.lng) } : null,
+          active_rows: activeRows,
+          active_orders: activeRows.map((r) => toEngineOrder(r, config)),
         };
       }
       const pending = await loadPendingOrders(tx);
@@ -910,17 +976,16 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
         availableCouriers: couriers.filter((c) => c.position).length,
         pendingOrders: pending.length, config,
       });
-      // Plafond absolu 4 : même l'attribution manuelle forcée
-      // ne crée jamais une 5e commande simultanée.
-      const activeCount = await tx.get(
-        `SELECT COUNT(*)::int AS n FROM orders
-          WHERE courier_id = $1 AND mode = 'livraison'
-            AND status = ANY($2)`,
-        courierId, ACTIVE_STATUSES,
-      );
-      if (activeCount.n >= 4) {
-        return { status: 409, error: 'batching_max_orders',
-          reasons: ['max_orders_reached'] };
+      // Plafond absolu 4 sous verrou (actives + offres
+      // proposées) : même forcée, jamais une 5e simultanée.
+      try {
+        await assertCourierCapacity(tx, courierId, { nowIso });
+      } catch (err) {
+        if (err.status) {
+          return { status: err.status, error: err.code,
+            reasons: ['max_orders_reached'] };
+        }
+        throw err;
       }
       const evaluation = evaluateCandidate({
         courier,
@@ -937,10 +1002,16 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
          WHERE order_id = $2 AND status = 'proposed'`,
         nowIso, orderId,
       );
-      const assigned = await assignOrderToCourier(tx, {
-        order, courier, evaluation, mode,
-        via: evaluation.feasible ? 'manual' : 'manual_forced', nowIso,
-      });
+      let assigned;
+      try {
+        assigned = await assignOrderToCourier(tx, {
+          order, courier, evaluation, mode,
+          via: evaluation.feasible ? 'manual' : 'manual_forced', nowIso,
+        });
+      } catch (err) {
+        if (err.status) return { status: err.status, error: err.code };
+        throw err;
+      }
       if (!assigned) return { status: 409, error: 'request_closed' };
       return {
         status: 200, orderId, mode,

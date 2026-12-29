@@ -56,10 +56,10 @@ function privateSignature(key, exp) {
     .update(`${key}.${exp}`)
     .digest('base64url');
 }
-export function privatePhotoUrl(image_key, now = Date.now()) {
+export function privatePhotoUrl(image_key, now = Date.now(), ttlMs = PRIVATE_URL_TTL_MS) {
   if (!image_key) return null;
   const key = String(image_key);
-  const exp = now + PRIVATE_URL_TTL_MS;
+  const exp = now + ttlMs;
   return `/api/images/${encodeURIComponent(key)}?exp=${exp}&sig=${privateSignature(key, exp)}`;
 }
 export function isValidPrivateSignature(key, exp, sig, now = Date.now()) {
@@ -330,6 +330,14 @@ imagesRouter.get('/:key', async (req, res) => {
         'SELECT id FROM orders WHERE dropoff_photo_key = $1 LIMIT 1', key,
       );
       if (proof) isPrivate = true;
+      if (!isPrivate) {
+        // Pièce d'identité : privée même si la métadonnée manque.
+        const identityDoc = await get(
+          'SELECT id FROM customers WHERE identity_image_key = $1 LIMIT 1',
+          key,
+        ).catch(() => null);
+        if (identityDoc) isPrivate = true;
+      }
     }
   } catch {
     // Base momentanément illisible : fail closed pour ce fichier.

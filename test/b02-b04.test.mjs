@@ -485,6 +485,11 @@ test('intégration B02/B04 HTTP + base jetable',
       const deliverOrder = await mkOrder({
         status: 'en_livraison', courierId: courier1.id });
       await addItemA(deliverOrder.id);
+      // LIV-TRIP-03 : ramassage réel confirmé avant la remise.
+      await run(
+        `UPDATE orders SET picked_up_at = $1,
+           courier_trip_stage = 'en_livraison' WHERE id = $2`,
+        now, deliverOrder.id);
       res = await call('POST',
         `/courier/deliveries/${deliverOrder.id}/confirm`,
         { handover_code: deliverOrder.handover_code },
@@ -514,6 +519,10 @@ test('intégration B02/B04 HTTP + base jetable',
       // Livraison avec encaissement déclaré à la remise.
       const deliverPaid = await mkOrder({
         status: 'en_livraison', courierId: courier1.id });
+      await run(
+        `UPDATE orders SET picked_up_at = $1,
+           courier_trip_stage = 'en_livraison' WHERE id = $2`,
+        now, deliverPaid.id);
       res = await call('POST',
         `/courier/deliveries/${deliverPaid.id}/confirm`,
         { handover_code: deliverPaid.handover_code,
@@ -617,14 +626,21 @@ test('intégration B02/B04 HTTP + base jetable',
         `/courier/deliveries/${readyStart.id}/start`,
         {}, courierToken(courier1));
       assert.equal(res.status, 200);
-      assert.ok(res.data.order.picked_up_at);
+      // LIV-TRIP-03 : départ depuis « prete » ne pose plus
+      // picked_up_at (en route vers le commerce seulement).
+      assert.equal(res.data.order.picked_up_at, null);
+      assert.equal(res.data.order.courier_trip_stage, 'en_route_commerce');
 
       // --- LIV-01 : garde-fous dépôt (dropoff).
       const dropoffOrder = await mkOrder({
         status: 'en_livraison', courierId: courier1.id });
       await run(
-        'UPDATE orders SET dropoff_photo_key = $1 WHERE id = $2',
-        'preuve-test.jpg', dropoffOrder.id);
+        `UPDATE orders SET dropoff_photo_key = $1,
+           picked_up_at = $3, courier_trip_stage = 'en_livraison',
+           amount_collected_cents = total_cents,
+           payment_status = 'collected'
+         WHERE id = $2`,
+        'preuve-test.jpg', dropoffOrder.id, new Date().toISOString());
       res = await call('POST',
         `/courier/deliveries/${dropoffOrder.id}/confirm-dropoff`,
         {}, courierToken(courier1));
@@ -638,8 +654,8 @@ test('intégration B02/B04 HTTP + base jetable',
         { dropoff_authorized: true }, courierToken(courier1));
       assert.equal(res.status, 200, JSON.stringify(res.data));
       assert.equal(res.data.order.status, 'terminee');
-      // Paiement dû non encaissé : pending, jamais « payé ».
-      assert.equal(res.data.order.payment_status, 'pending');
+      // LIV-TRIP-02 : dépôt seulement paiement réglé (collected).
+      assert.equal(res.data.order.payment_status, 'collected');
 
       // --- SAV-01 fondation : ticket client lié à SA commande.
       const customerToken = signToken(customer);

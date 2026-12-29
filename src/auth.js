@@ -137,6 +137,12 @@ function publicCustomer(row) {
     email_verified: Boolean(row.email_verified_at),
     phone_verified: Boolean(row.phone_verified_at),
     account_status: row.account_status || 'active',
+    // Vérification pièce d'identité (comptant, décision Riad) :
+    // statut seulement, jamais l'image ni un numéro de pièce.
+    identity_verification_status:
+      row.identity_verification_status || 'none',
+    identity_document_type: row.identity_document_type || null,
+    identity_refusal_reason: row.identity_refusal_reason || null,
     photo_url: photoUrl(row.photo_key),
     bio: row.bio || null,
     address: row.address || null,

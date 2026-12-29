@@ -29,6 +29,10 @@ import { identityRouter, migrateIdentities } from './identity.js';
 import { adminBatchingRouter, batchingRouter } from './batching.js';
 import { adminSupportRouter, supportRouter } from './support.js';
 import { adminFinanceRouter, financeRouter } from './finance-routes.js';
+import {
+  adminIdentityVerificationRouter,
+  identityVerificationRouter,
+} from './identity-verification.js';
 import crypto from 'node:crypto';
 import { normalizeRoutePath } from './rate-limit.js';
 import { productionSecretIssues, redactForLog } from './security.js';
@@ -177,6 +181,7 @@ app.use('/api', batchingRouter);
 app.use('/api', financeRouter);
 app.use('/api', addressRouter);
 app.use('/api', supportRouter);
+app.use('/api', identityVerificationRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/admin', uploadRouter);
 app.use('/api/admin', reportsRouter);
@@ -187,6 +192,7 @@ app.use('/api/admin', adminReviewsRouter);
 app.use('/api/admin', adminBatchingRouter);
 app.use('/api/admin', adminFinanceRouter);
 app.use('/api/admin', adminSupportRouter);
+app.use('/api/admin', adminIdentityVerificationRouter);
 app.use('/api/images', imagesRouter);
 app.use('/api', googleRouter);
 

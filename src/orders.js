@@ -43,6 +43,10 @@ import {
   writeLedgerGroup,
 } from './finance-core.js';
 import { rateLimit } from './rate-limit.js';
+import {
+  assertCourierCapacity,
+  lockEligibleCourier,
+} from './courier-assignment.js';
 
 const ORDER_STATUSES = ['recue', 'en_preparation', 'prete', 'en_livraison', 'terminee', 'annulee'];
 const ITEM_STATUSES = ['a_collecter', 'collecte', 'manquant'];
@@ -562,6 +566,7 @@ function publicOrder(
     courier_name: row.courier_name ?? null,
     courier_requested_at: row.courier_requested_at ?? null,
     picked_up_at: row.picked_up_at ?? null,
+    courier_trip_stage: row.courier_trip_stage ?? null,
     estimated_delivery_at: row.estimated_delivery_at ?? null,
     delivery_deadline_at: row.delivery_deadline_at ?? null,
     pickup_address: row.pickup_address ?? null,
@@ -941,6 +946,26 @@ async function prepareCheckout(body, customer) {
   }
   const payment = validatePaymentMethod(body);
   if (payment.error) return { error: payment.error, status: 400 };
+  // Décision Riad 2026-12-28 20 h 34 : comptant ET débit
+  // Interac à la livraison réservés aux clients vérifiés par
+  // pièce d'identité (passeport ou permis). Non vérifié : aucun
+  // paiement à la livraison, seulement le paiement en ligne
+  // quand il existera. Garde serveur commune au devis et au
+  // checkout (prepareCheckout), jamais Flutter seul.
+  if (mode === 'livraison' &&
+      customer?.identity_verification_status !== 'verified') {
+    return {
+      error: 'payment_requires_identity_verification',
+      status: 403,
+      message: 'Le paiement comptant et le débit Interac à la ' +
+        'livraison sont réservés aux clients dont l’identité ' +
+        'est vérifiée (passeport ou permis de conduire). ' +
+        'Vérifiez votre identité dans Mon compte.',
+      payment_method: payment.payment_method,
+      identity_verification_status:
+        customer?.identity_verification_status || 'none',
+    };
+  }
 
   const postal_code = String(body.postal_code || '').trim();
   const zone = quoteFees({ postal_code, mode });
@@ -2545,23 +2570,12 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
   try {
     await transaction(async (db) => {
       if (courierId != null) {
-        // Verrou livreur : sérialise le comptage des commandes
-        // actives (plafond 4) entre assignations concurrentes.
-        const courier = await db.get(
-          'SELECT id, status FROM couriers WHERE id = $1 FOR UPDATE',
-          courierId,
-        );
-        if (!courier) throw orderError(404, 'courier_not_found');
-        if (courier.status && courier.status !== 'approuve') {
-          throw orderError(409, 'courier_not_approved');
-        }
-        const active = await db.get(
-          `SELECT COUNT(*)::int AS n FROM orders
-            WHERE courier_id = $1 AND mode = 'livraison'
-              AND status IN ('en_preparation', 'prete', 'en_livraison')`,
-          courierId,
-        );
-        if (active.n >= 4) throw orderError(409, 'batching_max_orders');
+        // LIV-OFFER-02 : même garde que tous les chemins —
+        // verrou livreur, éligibilité dure (approuvé + double
+        // vérification + identité), plafond 4 actives + offres
+        // proposées, sous verrou.
+        await lockEligibleCourier(db, courierId);
+        await assertCourierCapacity(db, courierId);
       }
       const updated = await db.run(
         `UPDATE orders SET courier_id = $1, updated_at = $2
