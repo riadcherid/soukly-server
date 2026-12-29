@@ -100,60 +100,128 @@ export async function registerUploadedFile({
   }
 }
 
-/// ID-PRIV-01 : suppression d'un fichier sensible. D'abord la
-/// métadonnée passe privée + deletion_pending (la route images
-/// refuse alors tout service sans signature, et l'orphelin sans
-/// métadonnée n'est jamais servi non plus), puis suppression
-/// disque ; échec disque = quarantaine par renommage hors
-/// extension image (inaccessible par la route) + métadonnée
-/// conservée pour retry. La métadonnée n'est effacée qu'après
-/// suppression disque confirmée. Renvoie true si tout est effacé.
+/// ID-PRIV-01-R1 : tombstone durable. Insère la métadonnée si
+/// absente (jamais de suppression sans trace), passe privée +
+/// deletion_pending. Appelable DANS la transaction métier (db)
+/// pour qu'un crash après commit laisse un retry, pas un orphelin.
+export async function markSensitiveDeletionPending(imageKey, {
+  db = null, purpose = 'sensitive_deletion',
+} = {}) {
+  if (!imageKey) return;
+  const now = new Date().toISOString();
+  await (db?.run || run)(
+    `INSERT INTO uploaded_files
+       (image_key, owner_type, owner_id, purpose, order_id,
+        visibility, created_at, deletion_pending,
+        deletion_requested_at)
+     VALUES ($1, 'system', NULL, $2, NULL, 'private', $3, TRUE, $3)
+     ON CONFLICT (image_key) DO UPDATE SET
+       visibility = 'private', deletion_pending = TRUE,
+       deletion_requested_at =
+         COALESCE(uploaded_files.deletion_requested_at, $3)`,
+    String(imageKey), purpose, now,
+  );
+}
+
+/// ID-PRIV-01-R1 : suppression durable d'un fichier sensible.
+/// Tombstone d'abord, puis suppression de l'original ET de la
+/// variante .quarantined ; succès seulement si les deux sont
+/// absents du disque (vérifié). Échec = tombstone conservé,
+/// tentatives/erreur journalisées (code seulement, aucune PII),
+/// alerte admin visible, retry au démarrage/avant file admin.
 export async function deleteSensitiveUploadedFile(imageKey, {
   db = null, dir = UPLOAD_DIR,
 } = {}) {
   if (!imageKey) return true;
   const key = String(imageKey);
   const query = db?.run || run;
+  await markSensitiveDeletionPending(key, { db });
   await query(
     `UPDATE uploaded_files
-        SET visibility = 'private', deletion_pending = TRUE,
-            deletion_requested_at = COALESCE(deletion_requested_at, $2)
+        SET deletion_attempts = deletion_attempts + 1,
+            deletion_last_attempt_at = $2
       WHERE image_key = $1`,
     key, new Date().toISOString(),
   );
+  const fail = async (code) => {
+    await query(
+      `UPDATE uploaded_files SET deletion_last_error = $2
+        WHERE image_key = $1`,
+      key, String(code || 'unlink_failed').slice(0, 80),
+    ).catch(() => null);
+    return false;
+  };
+  const root = path.resolve(dir);
   const filePath = path.resolve(dir, key);
-  if (!filePath.startsWith(path.resolve(dir) + path.sep)) return false;
-  try {
-    await fs.promises.unlink(filePath);
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      // Quarantaine inaccessible : renommage hors du motif servi.
-      const quarantined = `${filePath}.quarantined`;
-      try {
-        await fs.promises.rename(filePath, quarantined);
-        await fs.promises.unlink(quarantined);
-      } catch {
-        return false; // deletion_pending conservé pour retry
+  if (!filePath.startsWith(root + path.sep) || key.includes('/') ||
+      key.includes('\\')) {
+    return fail('invalid_key');
+  }
+  const quarantined = `${filePath}.quarantined`;
+  let lastError = null;
+  for (const target of [filePath, quarantined]) {
+    try {
+      await fs.promises.unlink(target);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      lastError = err;
+      if (target === filePath) {
+        // Quarantaine inaccessible, puis suppression immédiate.
+        try {
+          await fs.promises.rename(filePath, quarantined);
+          await fs.promises.unlink(quarantined);
+          lastError = null;
+        } catch (err2) {
+          if (err2.code !== 'ENOENT') lastError = err2;
+        }
       }
+    }
+  }
+  // Succès prouvé seulement si original ET quarantaine absents.
+  for (const target of [filePath, quarantined]) {
+    try {
+      await fs.promises.access(target);
+      return fail(lastError?.code || 'still_present');
+    } catch (err) {
+      if (err.code !== 'ENOENT') return fail(err.code);
     }
   }
   await query('DELETE FROM uploaded_files WHERE image_key = $1', key);
   return true;
 }
 
-/// Retry des suppressions sensibles en attente (quarantaine).
+/// Retry des suppressions sensibles en attente (tombstones).
 /// Appelé au démarrage et avant la file admin identité.
+/// Renvoie aussi les échecs restants pour l'alerte admin.
 export async function retryPendingSensitiveDeletions() {
   const { all } = await import('./db.js');
   const rows = await all(
     `SELECT image_key FROM uploaded_files
-      WHERE deletion_pending = TRUE LIMIT 100`,
+      WHERE deletion_pending = TRUE
+      ORDER BY deletion_requested_at NULLS FIRST LIMIT 100`,
   );
   let done = 0;
+  const failed = [];
   for (const row of rows) {
     if (await deleteSensitiveUploadedFile(row.image_key)) done += 1;
+    else failed.push(row.image_key);
   }
-  return { pending: rows.length, done };
+  return { pending: rows.length, done, failed: failed.length };
+}
+
+/// Alertes admin : suppressions sensibles toujours en attente
+/// (clé technique, tentatives, dernier code d'erreur — aucune
+/// PII, aucun contenu).
+export async function pendingSensitiveDeletionAlerts() {
+  const { all } = await import('./db.js');
+  return all(
+    `SELECT image_key, purpose, deletion_requested_at,
+            deletion_attempts, deletion_last_attempt_at,
+            deletion_last_error
+       FROM uploaded_files
+      WHERE deletion_pending = TRUE
+      ORDER BY deletion_requested_at NULLS FIRST LIMIT 100`,
+  );
 }
 
 /// Supprime le fichier d'une photo uploadée (suppression de la

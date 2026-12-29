@@ -37,6 +37,8 @@ import {
   privatePhotoUrl,
   registerUploadedFile,
   retryPendingSensitiveDeletions,
+  markSensitiveDeletionPending,
+  pendingSensitiveDeletionAlerts,
   validateUploadedPhoto,
 } from './photos.js';
 import { rateLimit } from './rate-limit.js';
@@ -140,10 +142,21 @@ identityVerificationRouter.post(
         });
       }
       const now = new Date().toISOString();
-      const previousKey = req.customer.identity_image_key;
       let updated;
+      let previousKey = null;
       try {
         updated = await transaction(async (db) => {
+        // R1 : clé précédente lue sous verrou DANS la transaction
+        // (jamais req.customer périmé), tombstone posé dans la
+        // même transaction avant commit.
+        const current = await db.get(
+          'SELECT * FROM customers WHERE id = $1 FOR UPDATE',
+          req.customer.id);
+        if (!current ||
+            current.identity_verification_status === 'verified') {
+          return null;
+        }
+        previousKey = current.identity_image_key;
         const result = await db.run(
           `UPDATE customers SET
              identity_verification_status = 'pending',
@@ -172,6 +185,11 @@ identityVerificationRouter.post(
             visibility: 'private',
             db, strict: true,
           });
+          if (previousKey && previousKey !== req.file.filename) {
+            await markSensitiveDeletionPending(previousKey, {
+              db, purpose: 'identity_document',
+            });
+          }
         }
         return row;
         });
@@ -202,8 +220,12 @@ identityVerificationRouter.delete(
   '/auth/me/identity-verification',
   requireAuth,
   async (req, res) => {
-    const imageKey = req.customer.identity_image_key;
+    let imageKey = null;
     const updated = await transaction(async (db) => {
+      const current = await db.get(
+        'SELECT * FROM customers WHERE id = $1 FOR UPDATE',
+        req.customer.id);
+      imageKey = current?.identity_image_key || null;
       const result = await db.run(
         `UPDATE customers SET
            identity_verification_status = 'none',
@@ -217,6 +239,11 @@ identityVerificationRouter.delete(
          WHERE id = $1 RETURNING *`,
         req.customer.id,
       );
+      if (imageKey) {
+        await markSensitiveDeletionPending(imageKey, {
+          db, purpose: 'identity_document',
+        });
+      }
       return result.rows[0];
     });
     await deleteIdentityImage(imageKey);
@@ -251,9 +278,12 @@ adminIdentityVerificationRouter.get(
         LIMIT 200`,
       status,
     );
+    const deletionAlerts =
+      await pendingSensitiveDeletionAlerts().catch(() => []);
     return res.json({
       ok: true,
       upload_enabled: identityDocsEnabled(),
+      deletion_alerts: deletionAlerts,
       storage_warning: identityDocsEnabled()
         ? 'Stockage médias éphémère sans disque persistant ' +
           '(B04) : ne pas collecter de vraies pièces avant ' +
@@ -318,6 +348,11 @@ adminIdentityVerificationRouter.post(
         now, decidedBy, decision === 'refuse' ? reason : null,
         customerId,
       );
+      if (customer.identity_image_key) {
+        await markSensitiveDeletionPending(
+          customer.identity_image_key,
+          { db, purpose: 'identity_document' });
+      }
       return {
         status: 200,
         customer: result.rows[0],
@@ -375,6 +410,11 @@ adminIdentityVerificationRouter.post(
          WHERE id = $4 RETURNING *`,
         documentType || null, now, decidedBy, customerId,
       );
+      if (customer.identity_image_key) {
+        await markSensitiveDeletionPending(
+          customer.identity_image_key,
+          { db, purpose: 'identity_document' });
+      }
       return {
         status: 200,
         customer: result.rows[0],

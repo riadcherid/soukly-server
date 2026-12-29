@@ -561,13 +561,55 @@ async function finalizeDelivery(order, {
   // livrée ≠ payée. Déjà terminée par une requête concurrente =
   // idempotent ; annulée entre-temps = 409.
   const outcome = await transaction(async (db) => {
+    // LIV-TRIP-02-R2 : relecture FOR UPDATE et revalidation
+    // complète DANS la transaction — une révocation de consigne
+    // ou un encaissement concurrent ne peut plus être perdu
+    // entre les gardes de la route et la clôture.
+    const fresh = await db.get(
+      'SELECT * FROM orders WHERE id = $1 FOR UPDATE', order.id);
+    if (!fresh) throw orderError(404, 'order_not_found');
+    if (viaDropoff) {
+      const guard = (status, code, extra = {}) => {
+        throw Object.assign(orderError(status, code), extra);
+      };
+      if (fresh.status !== 'en_livraison' ||
+          (courierId != null && fresh.courier_id !== courierId)) {
+        guard(409, 'order_not_in_delivery');
+      }
+      if (!fresh.dropoff_photo_key) {
+        guard(400, 'dropoff_photo_required');
+      }
+      if (!fresh.picked_up_at) guard(409, 'pickup_not_confirmed');
+      if (fresh.dropoff_customer_authorized !== true) {
+        guard(409, 'dropoff_not_authorized', {
+          message: 'Dépôt refusé : le client n’a pas enregistré ' +
+            'de consigne autorisant le dépôt devant la porte. ' +
+            'Remettez la commande en main propre avec le code, ' +
+            'ou créez un incident SAV.',
+          incident_available: true,
+        });
+      }
+      const dueCents = dropoffPaymentDueCents(
+        fresh, amountCollectedCents);
+      if (dueCents > 0) {
+        guard(409, 'dropoff_payment_due', {
+          amount_due_cents: dueCents,
+          message: 'Dépôt interdit : un paiement est encore dû ' +
+            'à la livraison. Remettez la commande en main propre ' +
+            'contre paiement, ou rapportez-la et créez un ' +
+            'incident SAV.',
+          incident_available: true,
+        });
+      }
+    }
     const updated = await db.run(
       `UPDATE orders SET status = 'terminee', final_total_cents = $1,
          updated_at = $2
        WHERE id = $3 AND status = 'en_livraison'
          AND courier_id IS NOT DISTINCT FROM $4
        RETURNING *`,
-      finalTotal, now, order.id, courierId ?? order.courier_id ?? null,
+      fresh.final_total_cents ?? fresh.total_cents, now, order.id,
+      courierId ?? fresh.courier_id ?? null,
     );
     if (updated.rows.length === 0) return { transitioned: false };
     if (amountCollectedCents > 0) {
@@ -777,7 +819,15 @@ courierRouter.post('/courier/deliveries/:id/confirm-dropoff', requireCourier, re
     return res.json({ ok: true, order: finished });
   } catch (err) {
     if (err.status) {
-      return res.status(err.status).json({ ok: false, error: err.code });
+      return res.status(err.status).json({
+        ok: false, error: err.code,
+        ...(err.message && err.message !== err.code
+          ? { message: err.message } : {}),
+        ...(err.amount_due_cents != null
+          ? { amount_due_cents: err.amount_due_cents } : {}),
+        ...(err.incident_available
+          ? { incident_available: true } : {}),
+      });
     }
     throw err;
   }

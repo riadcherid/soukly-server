@@ -1565,6 +1565,13 @@ ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
   deletion_pending BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
   deletion_requested_at TEXT;
+-- ID-PRIV-01-R1 (2026-12-29) : tombstone durable + alerte admin.
+ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
+  deletion_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
+  deletion_last_attempt_at TEXT;
+ALTER TABLE uploaded_files ADD COLUMN IF NOT EXISTS
+  deletion_last_error TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS
   dropoff_customer_authorized BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS
