@@ -289,6 +289,20 @@ courierRouter.post(
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(404).json({ ok: false, error: 'order_not_found' });
     }
+    // FIN-LIV-02-R1 : l'app renvoie le type de véhicule et le
+    // montant affichés au livreur (GET /courier/requests). Sans
+    // ces champs, aucune assignation aveugle : l'app doit
+    // rafraîchir la liste et confirmer le montant vu.
+    const expectedOwnership =
+      String(req.body?.expected_vehicle_ownership || '');
+    const expectedGuaranteed = req.body?.expected_guaranteed_cents;
+    if (!['personnel', 'soukly'].includes(expectedOwnership) ||
+        !Number.isInteger(expectedGuaranteed) ||
+        expectedGuaranteed < 0) {
+      return res.status(400).json({
+        ok: false, error: 'expected_vehicle_ownership_required',
+      });
+    }
     const batching = await import('./batching.js');
     const can = await batching.courierCanAcceptMore(req.courier.id);
     if (!can.ok) {
@@ -303,6 +317,28 @@ courierRouter.post(
         // (actives + offres proposées) sous verrou, comme tous
         // les chemins d'attribution.
         const lockedCourier = await lockEligibleCourier(db, req.courier.id);
+        // FIN-LIV-02-R1 : revérification sous verrou, cohérente
+        // avec FIN-LIV-02 (batching) — si le type de véhicule
+        // (ou le montant qui en découle) a changé depuis
+        // l'affichage, refus propre 409, aucune assignation ni
+        // dû ; l'app rafraîchit et le livreur reconfirme le
+        // nouveau montant.
+        const currentOwnership =
+          lockedCourier.vehicle_ownership || 'personnel';
+        if (currentOwnership !== expectedOwnership) {
+          throw orderError(409, 'request_vehicle_ownership_changed');
+        }
+        const shownOrder = await db.get(
+          'SELECT * FROM orders WHERE id = $1 FOR UPDATE', id);
+        if (shownOrder && shownOrder.courier_id == null &&
+            shownOrder.courier_requested_at) {
+          const pay = finance.courierPayBreakdown(
+            shownOrder, undefined, currentOwnership);
+          if (pay.guaranteed_cents !== expectedGuaranteed) {
+            throw orderError(
+              409, 'request_vehicle_ownership_changed');
+          }
+        }
         await assertCourierCapacity(db, req.courier.id, {
           maxOrders, nowIso: now,
         });

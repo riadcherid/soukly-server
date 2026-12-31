@@ -218,16 +218,31 @@ adminFinanceRouter.post('/finance/payouts', async (req, res) => {
   const entryType = type === 'merchant'
     ? 'merchant_net_due' : 'courier_guarantee_assigned';
   const created = await transaction(async (db) => {
+    // FIN-LIV-01-R1 : sérialiser les créations de lots d'un même
+    // bénéficiaire. Deux POST simultanés : le second attend la
+    // fin du premier, relit les allocations commises et répond
+    // 409 nothing_to_pay_out, jamais un double lot ni un 500.
+    await db.get(
+      'SELECT pg_advisory_xact_lock(hashtext($1))',
+      `payout:${type}:${beneficiaryId}`,
+    );
     // FIN-LIV-01 : un livreur n'est éligible que pour le solde
     // NET de ses épisodes sur une commande terminée dont il est
     // le livreur ACTUEL. Un premier livreur retiré/réattribué
     // (solde net 0 après contre-écriture) n'entre jamais dans
-    // un lot, et un même livreur réassigné après retrait n'est
-    // payé qu'une fois (net, rattaché à sa dernière écriture
-    // d'assignation non encore versée).
+    // un lot.
+    // FIN-LIV-01-R1 : éligible = net MOINS déjà alloué dans des
+    // lots en attente/approuvés/payés pour la même obligation
+    // (commande + livreur). Les lots annulés/échoués libèrent
+    // le solde. La dernière écriture d'assignation est choisie
+    // indépendamment de payout_items : un vieil épisode annulé
+    // ne peut plus rouvrir le même solde.
     const entries = type === 'courier'
       ? await db.all(
-        `SELECT latest.id, net.amount_cents
+        `SELECT latest.id, net.order_id,
+                (net.amount_cents
+                  - COALESCE(alloc.amount_cents, 0))::int
+                  AS amount_cents
            FROM (
              SELECT fl.order_id,
                     SUM(fl.amount_cents)::int AS amount_cents
@@ -243,17 +258,31 @@ adminFinanceRouter.post('/finance/payouts', async (req, res) => {
               GROUP BY fl.order_id
              HAVING SUM(fl.amount_cents) > 0
            ) net
+           LEFT JOIN LATERAL (
+             SELECT COALESCE(SUM(pi.amount_cents), 0)::int
+                      AS amount_cents
+               FROM payout_items pi
+               JOIN payout_batches pb
+                 ON pb.id = pi.payout_batch_id
+               JOIN finance_ledger fl3
+                 ON fl3.id = pi.ledger_entry_id
+              WHERE pb.beneficiary_type = 'courier'
+                AND pb.beneficiary_id = $1
+                AND pb.status IN (
+                  'pending_approval', 'approved', 'paid')
+                AND COALESCE(pi.order_id, fl3.order_id)
+                      = net.order_id
+           ) alloc ON true
            JOIN LATERAL (
              SELECT fl2.id FROM finance_ledger fl2
               WHERE fl2.order_id = net.order_id
                 AND fl2.beneficiary_type = 'courier'
                 AND fl2.beneficiary_id = $1
                 AND fl2.entry_type = 'courier_guarantee_assigned'
-                AND NOT EXISTS (
-                  SELECT 1 FROM payout_items pi
-                   WHERE pi.ledger_entry_id = fl2.id)
               ORDER BY fl2.id DESC LIMIT 1
            ) latest ON true
+          WHERE net.amount_cents
+                  - COALESCE(alloc.amount_cents, 0) > 0
           ORDER BY latest.id`,
         beneficiaryId,
       )
@@ -264,7 +293,11 @@ adminFinanceRouter.post('/finance/payouts', async (req, res) => {
             AND fl.beneficiary_id = $3 AND o.status = 'terminee'
             AND NOT EXISTS (
               SELECT 1 FROM payout_items pi
-               WHERE pi.ledger_entry_id = fl.id)
+               JOIN payout_batches pb
+                 ON pb.id = pi.payout_batch_id
+               WHERE pi.ledger_entry_id = fl.id
+                 AND pb.status IN (
+                   'pending_approval', 'approved', 'paid'))
           ORDER BY fl.id FOR UPDATE OF fl`,
         entryType, type, beneficiaryId,
       );
@@ -283,9 +316,11 @@ adminFinanceRouter.post('/finance/payouts', async (req, res) => {
     for (const entry of entries) {
       await db.run(
         `INSERT INTO payout_items
-           (payout_batch_id, ledger_entry_id, amount_cents, created_at)
-         VALUES ($1, $2, $3, $4)`,
-        batch.rows[0].id, entry.id, entry.amount_cents, now,
+           (payout_batch_id, ledger_entry_id, amount_cents,
+            order_id, beneficiary_type, beneficiary_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        batch.rows[0].id, entry.id, entry.amount_cents,
+        entry.order_id ?? null, type, beneficiaryId, now,
       );
     }
     return { ...batch.rows[0], items: entries.length };

@@ -223,7 +223,9 @@ test('intégration LIV P0 HTTP + base jetable',
       // 5e refusée partout : historique, PATCH, admin force.
       const fifth = await mkOrder();
       let res = await call('POST',
-        `/courier/requests/${fifth.id}/accept`, {}, token);
+        `/courier/requests/${fifth.id}/accept`,
+        { expected_vehicle_ownership: 'personnel',
+          expected_guaranteed_cents: 299 }, token);
       assert.equal(res.status, 409);
       assert.equal(res.data.error, 'batching_max_orders');
       res = await call('PATCH', `/orders/${fifth.id}/assign`,

@@ -234,7 +234,8 @@ test('intégration véhicule Soukly/personnel HTTP + journal',
       // Acceptation Soukly : snapshot + journal (livreur 100,
       // Soukly 449, offset -549, somme 0).
       res = await call('POST', `/courier/requests/${orderA.id}/accept`,
-        {}, souklyToken);
+        { expected_vehicle_ownership: 'soukly',
+          expected_guaranteed_cents: 100 }, souklyToken);
       assert.equal(res.status, 200, JSON.stringify(res.data));
       assert.equal(res.data.order.courier_vehicle_ownership, 'soukly');
       assert.equal(res.data.order.courier_guaranteed_cents, 100);

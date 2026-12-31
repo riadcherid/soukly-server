@@ -563,9 +563,11 @@ test('intégration B02/B04 HTTP + base jetable',
       const sharedRequest = await mkRequest();
       const [acc1, acc2] = await Promise.all([
         call('POST', `/courier/requests/${sharedRequest.id}/accept`,
-          {}, courierToken(courier1)),
+          { expected_vehicle_ownership: 'personnel',
+            expected_guaranteed_cents: 499 }, courierToken(courier1)),
         call('POST', `/courier/requests/${sharedRequest.id}/accept`,
-          {}, courierToken(courier2)),
+          { expected_vehicle_ownership: 'personnel',
+            expected_guaranteed_cents: 499 }, courierToken(courier2)),
       ]);
       assert.deepEqual([acc1.status, acc2.status].sort(), [200, 409]);
       const loser = acc1.status === 409 ? acc1 : acc2;
@@ -587,9 +589,11 @@ test('intégration B02/B04 HTTP + base jetable',
       const reqB = await mkRequest();
       const [capA, capB] = await Promise.all([
         call('POST', `/courier/requests/${reqA.id}/accept`,
-          {}, courierToken(courier3)),
+          { expected_vehicle_ownership: 'personnel',
+            expected_guaranteed_cents: 499 }, courierToken(courier3)),
         call('POST', `/courier/requests/${reqB.id}/accept`,
-          {}, courierToken(courier3)),
+          { expected_vehicle_ownership: 'personnel',
+            expected_guaranteed_cents: 499 }, courierToken(courier3)),
       ]);
       assert.deepEqual([capA.status, capB.status].sort(), [200, 409]);
       const capLoser = capA.status === 409 ? capA : capB;

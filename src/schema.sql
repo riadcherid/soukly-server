@@ -1161,8 +1161,8 @@ CREATE INDEX IF NOT EXISTS idx_finance_ledger_group
 
 -- Versements : modèle et états seulement (aucun prestataire
 -- branché, aucune dépense) en attendant la décision de Riad et
--- l'ouverture de la compagnie. Un écriture du journal ne peut
--- entrer que dans un seul versement (anti-double-paie).
+-- l'ouverture de la compagnie. Anti-double-paie : voir
+-- FIN-LIV-01-R1 ci-dessous (obligation commande/bénéficiaire).
 CREATE TABLE IF NOT EXISTS payout_batches (
   id SERIAL PRIMARY KEY,
   beneficiary_type TEXT NOT NULL
@@ -1182,11 +1182,51 @@ CREATE TABLE IF NOT EXISTS payout_items (
   id SERIAL PRIMARY KEY,
   payout_batch_id INTEGER NOT NULL
     REFERENCES payout_batches(id) ON DELETE CASCADE,
-  ledger_entry_id INTEGER NOT NULL UNIQUE
+  ledger_entry_id INTEGER NOT NULL
     REFERENCES finance_ledger(id) ON DELETE CASCADE,
   amount_cents INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- FIN-LIV-01-R1 (0.9.10) : l'obligation versée est
+-- commande + bénéficiaire, pas une écriture isolée. Un même
+-- solde net peut être rattaché à la dernière écriture
+-- d'assignation après annulation d'un lot, et un solde partiel
+-- restant peut faire l'objet d'un lot ultérieur : l'unicité
+-- par écriture est retirée, l'anti-double-paie est le calcul
+-- « net - déjà alloué (lots en attente/approuvés/payés) »
+-- sous verrou consultatif par bénéficiaire (finance-routes).
+-- Colonnes dénormalisées pour le rapprochement direct.
+ALTER TABLE payout_items ADD COLUMN IF NOT EXISTS order_id INTEGER;
+ALTER TABLE payout_items
+  ADD COLUMN IF NOT EXISTS beneficiary_type TEXT;
+ALTER TABLE payout_items
+  ADD COLUMN IF NOT EXISTS beneficiary_id INTEGER;
+UPDATE payout_items pi
+   SET order_id = COALESCE(pi.order_id, fl.order_id),
+       beneficiary_type = COALESCE(
+         pi.beneficiary_type, pb.beneficiary_type),
+       beneficiary_id = COALESCE(
+         pi.beneficiary_id, pb.beneficiary_id)
+  FROM payout_batches pb, finance_ledger fl
+ WHERE pb.id = pi.payout_batch_id
+   AND fl.id = pi.ledger_entry_id
+   AND (pi.order_id IS NULL OR pi.beneficiary_type IS NULL
+        OR pi.beneficiary_id IS NULL);
+DO $$
+DECLARE c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname FROM pg_constraint
+     WHERE conrelid = 'payout_items'::regclass
+       AND contype = 'u'
+  LOOP
+    EXECUTE format(
+      'ALTER TABLE payout_items DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_payout_items_obligation
+  ON payout_items (beneficiary_type, beneficiary_id, order_id);
 
 -- Offres batching : détail de rémunération figé à la proposition
 -- (livraison / pourboire / complément / garanti), earnings_cents
