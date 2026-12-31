@@ -218,17 +218,56 @@ adminFinanceRouter.post('/finance/payouts', async (req, res) => {
   const entryType = type === 'merchant'
     ? 'merchant_net_due' : 'courier_guarantee_assigned';
   const created = await transaction(async (db) => {
-    const entries = await db.all(
-      `SELECT fl.* FROM finance_ledger fl
-         JOIN orders o ON o.id = fl.order_id
-        WHERE fl.entry_type = $1 AND fl.beneficiary_type = $2
-          AND fl.beneficiary_id = $3 AND o.status = 'terminee'
-          AND NOT EXISTS (
-            SELECT 1 FROM payout_items pi
-             WHERE pi.ledger_entry_id = fl.id)
-        ORDER BY fl.id FOR UPDATE OF fl`,
-      entryType, type, beneficiaryId,
-    );
+    // FIN-LIV-01 : un livreur n'est éligible que pour le solde
+    // NET de ses épisodes sur une commande terminée dont il est
+    // le livreur ACTUEL. Un premier livreur retiré/réattribué
+    // (solde net 0 après contre-écriture) n'entre jamais dans
+    // un lot, et un même livreur réassigné après retrait n'est
+    // payé qu'une fois (net, rattaché à sa dernière écriture
+    // d'assignation non encore versée).
+    const entries = type === 'courier'
+      ? await db.all(
+        `SELECT latest.id, net.amount_cents
+           FROM (
+             SELECT fl.order_id,
+                    SUM(fl.amount_cents)::int AS amount_cents
+               FROM finance_ledger fl
+               JOIN orders o ON o.id = fl.order_id
+              WHERE fl.beneficiary_type = 'courier'
+                AND fl.beneficiary_id = $1
+                AND fl.entry_type IN (
+                  'courier_guarantee_assigned',
+                  'courier_guarantee_unassigned_reversal')
+                AND o.status = 'terminee'
+                AND o.courier_id = $1
+              GROUP BY fl.order_id
+             HAVING SUM(fl.amount_cents) > 0
+           ) net
+           JOIN LATERAL (
+             SELECT fl2.id FROM finance_ledger fl2
+              WHERE fl2.order_id = net.order_id
+                AND fl2.beneficiary_type = 'courier'
+                AND fl2.beneficiary_id = $1
+                AND fl2.entry_type = 'courier_guarantee_assigned'
+                AND NOT EXISTS (
+                  SELECT 1 FROM payout_items pi
+                   WHERE pi.ledger_entry_id = fl2.id)
+              ORDER BY fl2.id DESC LIMIT 1
+           ) latest ON true
+          ORDER BY latest.id`,
+        beneficiaryId,
+      )
+      : await db.all(
+        `SELECT fl.* FROM finance_ledger fl
+           JOIN orders o ON o.id = fl.order_id
+          WHERE fl.entry_type = $1 AND fl.beneficiary_type = $2
+            AND fl.beneficiary_id = $3 AND o.status = 'terminee'
+            AND NOT EXISTS (
+              SELECT 1 FROM payout_items pi
+               WHERE pi.ledger_entry_id = fl.id)
+          ORDER BY fl.id FOR UPDATE OF fl`,
+        entryType, type, beneficiaryId,
+      );
     if (entries.length === 0) return null;
     const total = entries.reduce((s, e) => s + e.amount_cents, 0);
     const now = new Date().toISOString();

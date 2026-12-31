@@ -26,6 +26,7 @@ import {
 } from './outbox.js';
 import {
   courierPayBreakdown,
+  normalizeVehicleOwnership,
   recordCourierAssignment,
 } from './finance-core.js';
 import {
@@ -452,7 +453,7 @@ export async function recordLivePosition(courierId, lat, lng) {
 
 async function assignOrderToCourier(tx, {
   order, courier, evaluation, mode, via, nowIso, excludeOfferId = null,
-  countProposed = true,
+  countProposed = true, expectedOwnership = null,
 }) {
   // LIV-OFFER-02 garde centrale : éligibilité dure + plafond 4
   // sous verrou livreur, sur tout chemin batching/admin, force
@@ -464,6 +465,19 @@ async function assignOrderToCourier(tx, {
   // Snapshot propriété du véhicule à l'assignation (règle
   // 2026-12-30), lu sous verrou : l'historique ne bouge plus.
   const ownership = lockedCourier.vehicle_ownership || 'personnel';
+  // FIN-LIV-02 : acceptation d'une offre = le snapshot de
+  // l'offre fait foi. Si le type du livreur a changé entre la
+  // proposition et l'acceptation, on refuse proprement (409)
+  // plutôt que de payer un autre montant que celui promis et
+  // accepté ; le cycle reproposera au montant corrigé.
+  if (expectedOwnership != null &&
+      normalizeVehicleOwnership(expectedOwnership) !==
+        normalizeVehicleOwnership(ownership)) {
+    const err = new Error('offer_vehicle_ownership_changed');
+    err.status = 409;
+    err.code = 'offer_vehicle_ownership_changed';
+    throw err;
+  }
   const updated = await tx.run(
     `UPDATE orders SET courier_id = $1, updated_at = $2,
        courier_vehicle_ownership = $4
@@ -657,8 +671,9 @@ batchingRouter.post(
       outcome = await transaction(async (tx) => {
         // LIV-OFFER-02 : verrou livreur d'abord (ordre constant),
         // éligibilité dure revérifiée sous verrou.
+        let lockedCourier;
         try {
-          await lockEligibleCourier(tx, req.courier.id);
+          lockedCourier = await lockEligibleCourier(tx, req.courier.id);
         } catch (err) {
           if (err.status) return { status: err.status, error: err.code };
           throw err;
@@ -679,6 +694,26 @@ batchingRouter.post(
             );
           }
           return { status: 409, error: 'offer_closed' };
+        }
+        // FIN-LIV-02 : type de véhicule changé depuis la
+        // proposition = offre invalidée proprement, aucun
+        // montant différent de celui promis n'est assigné. Le
+        // cycle batching reproposera au montant corrigé, que le
+        // livreur acceptera en connaissance de cause. Offre
+        // ancienne sans snapshot : type actuel, rien de promis
+        // d'autre au journal.
+        if (offer.courier_vehicle_ownership != null &&
+            normalizeVehicleOwnership(offer.courier_vehicle_ownership) !==
+              normalizeVehicleOwnership(
+                lockedCourier.vehicle_ownership)) {
+          await tx.run(
+            `UPDATE batching_offers SET status = 'cancelled',
+               decided_at = $1 WHERE id = $2`,
+            nowIso, offerId,
+          );
+          return {
+            status: 409, error: 'offer_vehicle_ownership_changed',
+          };
         }
         const order = await tx.get(
           `${ORDER_SELECT} WHERE o.id = $1 FOR UPDATE OF o`,
@@ -721,6 +756,7 @@ batchingRouter.post(
             order, courier, evaluation, mode,
             via: 'offer_accepted', nowIso, excludeOfferId: offerId,
             countProposed: false,
+            expectedOwnership: offer.courier_vehicle_ownership,
           });
         } catch (err) {
           if (err.status) return { status: err.status, error: err.code };

@@ -40,6 +40,7 @@ import {
   orderCreatedLedgerEntries,
   pricingPayloadHash,
   recordCourierAssignment,
+  recordCourierUnassignment,
   writeLedgerGroup,
 } from './finance-core.js';
 import { rateLimit } from './rate-limit.js';
@@ -1735,6 +1736,13 @@ ordersRouter.patch(
           throw orderError(409, 'transition_invalid');
         }
         const updated = result.rows[0];
+        // FIN-LIV-01 : commande annulée avant livraison = dû
+        // livreur contre-écrit en entier, aucune indemnité
+        // (décision Riad 2026-12-31), même transaction.
+        if (check.status === 'annulee' && updated.courier_id != null) {
+          await recordCourierUnassignment(
+            db, id, updated.courier_id, 'order_cancelled_merchant');
+        }
         if (collected.amount_collected_cents != null &&
             collected.amount_collected_cents > 0) {
           await recordCollection(db, updated, {
@@ -2553,6 +2561,14 @@ ordersRouter.patch('/orders/:id/status', requireAdmin, async (req, res) => {
       if (updated.rows.length === 0) {
         throw orderError(409, 'transition_invalid');
       }
+      // FIN-LIV-01 : annulation admin (y compris retour au
+      // commerce / dépôt interdit soldés par l'admin) = dû
+      // livreur contre-écrit en entier, aucune indemnité
+      // (décision Riad 2026-12-31), même transaction.
+      if (status === 'annulee' && updated.rows[0].courier_id != null) {
+        await recordCourierUnassignment(
+          db, id, updated.rows[0].courier_id, 'order_cancelled_admin');
+      }
       if (collected.amount_collected_cents > 0) {
         await recordCollection(db, updated.rows[0], {
           amountCents: collected.amount_collected_cents,
@@ -2723,6 +2739,17 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
       );
       if (updated.rows.length === 0) {
         throw orderError(409, 'transition_invalid');
+      }
+      // FIN-LIV-01 : retrait/réattribution = ancien dû contre-
+      // écrit en entier avant la nouvelle assignation, aucune
+      // indemnité pour le premier livreur (décision Riad
+      // 2026-12-31 : « Rien, pas d'indemnité si la mission est
+      // retirée »). Même transaction que la mise à jour
+      // conditionnelle ci-dessus.
+      if (order.courier_id != null && order.courier_id !== courierId) {
+        await recordCourierUnassignment(
+          db, id, order.courier_id,
+          courierId == null ? 'courier_removed' : 'courier_reassigned');
       }
       if (courierId != null) {
         await recordCourierAssignment(

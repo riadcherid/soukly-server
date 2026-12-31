@@ -657,6 +657,17 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
   );
   if (hasOwnership &&
       vehicleOwnership !== (courier.vehicle_ownership || 'personnel')) {
+    // FIN-LIV-02 : les offres batching proposées au livreur
+    // promettent un montant calculé sur l'ancien type ; elles
+    // sont invalidées tout de suite, le cycle reproposera au
+    // montant corrigé. (L'acceptation revérifie aussi sous
+    // verrou : défense en profondeur.)
+    await run(
+      `UPDATE batching_offers
+          SET status = 'cancelled', decided_at = $1
+        WHERE courier_id = $2 AND status = 'proposed'`,
+      now, id,
+    );
     await logAdminEvent(req, 'courier_vehicle_ownership_changed', {
       courier_id: id,
       from: courier.vehicle_ownership || 'personnel',

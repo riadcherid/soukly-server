@@ -470,8 +470,28 @@ export function orderCreatedLedgerEntries(order, finance) {
 }
 
 
+/// FIN-LIV-01 (0.9.9) : chaque assignation est un ÉPISODE de
+/// mission distinct au journal (clé ...:assigned:<livreur>:epN).
+/// Avant, la clé commande+livreur rendait une réassignation au
+/// même livreur (ex. après changement de type de véhicule)
+/// partiellement ignorée par idempotence, et une réattribution
+/// à un autre livreur créait un 2e dû sans annuler le 1er.
+/// Les anciennes écritures (sans :epN, ≤ 0.9.8) comptent comme
+/// l'épisode 1 dans le comptage. L'appelant garantit, sous
+/// verrou/condition atomique, qu'un appel = une vraie nouvelle
+/// assignation (jamais un rejeu de la même).
+async function countLedgerEpisodes(db, base) {
+  const row = await db.get(
+    `SELECT COUNT(DISTINCT event_group)::int AS n
+       FROM finance_ledger
+      WHERE event_group = $1 OR event_group LIKE $1 || ':ep%'`,
+    base,
+  );
+  return row?.n || 0;
+}
+
 /// Transfert de la garantie livreur à l'assignation (append-only,
-/// idempotent par commande+livreur) : le dû non assigné créé à la
+/// un épisode par assignation) : le dû non assigné créé à la
 /// commande (livraison + pourboire + complément) devient dû au
 /// livreur assigné, sans double écriture.
 ///
@@ -489,20 +509,23 @@ export async function recordCourierAssignment(
   const pay = courierPayBreakdown(order, DEFAULT_PRICING_PARAMS, ownership);
   const unassignedDue = pay.guaranteed_cents + pay.platform_delivery_cents;
   if (unassignedDue <= 0) return 0;
-  const base = `order:${order.id}:assigned:${courierId}`;
+  const episodeBase = `order:${order.id}:assigned:${courierId}`;
+  const episode = (await countLedgerEpisodes(db, episodeBase)) + 1;
+  const base = `${episodeBase}:ep${episode}`;
   const entries = [
     {
       event_key: `${base}:courier`,
       entry_type: 'courier_guarantee_assigned',
       beneficiary_type: 'courier', beneficiary_id: courierId,
       amount_cents: pay.guaranteed_cents,
-      metadata: { ...pay },
+      metadata: { ...pay, episode },
     },
     {
       event_key: `${base}:unassigned`,
       entry_type: 'courier_guarantee_unassigned_offset',
       beneficiary_type: 'courier', beneficiary_id: null,
       amount_cents: -unassignedDue,
+      metadata: { episode },
     },
   ];
   if (pay.platform_delivery_cents > 0) {
@@ -511,12 +534,96 @@ export async function recordCourierAssignment(
       entry_type: 'platform_delivery_retained',
       beneficiary_type: 'platform', beneficiary_id: null,
       amount_cents: pay.platform_delivery_cents,
-      metadata: { ...pay },
+      metadata: { ...pay, episode },
     });
   }
   return writeLedgerGroup(db, {
     eventGroup: base,
     orderId: order.id,
     entries,
+    metadata: { episode },
+  });
+}
+
+/// FIN-LIV-01 (0.9.9, décision Riad 2026-12-31 : « Rien, pas
+/// d'indemnité si la mission est retirée ») : contre-écriture
+/// complète du dû net du livreur retiré/réattribué (ou de la
+/// commande annulée avant livraison). Le montant annulé est lu
+/// AU JOURNAL (solde net assigné − déjà contre-écrit, retenue
+/// plateforme incluse pour la voiture Soukly), jamais recalculé
+/// depuis le snapshot courant de la commande : l'annulation est
+/// exacte même si le type de véhicule a changé entre-temps.
+/// Aucune indemnité, pourboire inclus : rien n'est dû pour une
+/// mission non livrée. Le dû redevient « non assigné » (il sera
+/// repris par l'assignation suivante, ou restera non payable si
+/// la commande est annulée — les versements exigent une
+/// commande terminée ET le livreur actuel). Journal append-only :
+/// rien n'est effacé. Idempotent : solde net 0 = aucune écriture.
+/// À appeler dans la même transaction que le retrait/
+/// réattribution/annulation, après la mise à jour conditionnelle
+/// de la commande qui sérialise les concurrents.
+export async function recordCourierUnassignment(
+  db, orderId, courierId, reason = 'unassigned',
+) {
+  if (!courierId) return 0;
+  const assignedBase = `order:${orderId}:assigned:${courierId}`;
+  const unassignedBase = `order:${orderId}:unassigned:${courierId}`;
+  const nets = await db.get(
+    `SELECT
+       COALESCE(SUM(amount_cents) FILTER (
+         WHERE beneficiary_type = 'courier'
+           AND beneficiary_id = $2
+           AND entry_type IN ('courier_guarantee_assigned',
+                              'courier_guarantee_unassigned_reversal')
+       ), 0)::int AS courier_net,
+       COALESCE(SUM(amount_cents) FILTER (
+         WHERE entry_type IN ('platform_delivery_retained',
+                              'platform_delivery_retained_reversal')
+           AND (event_group = $3 OR event_group LIKE $3 || ':ep%'
+                OR event_group = $4 OR event_group LIKE $4 || ':ep%')
+       ), 0)::int AS platform_net
+       FROM finance_ledger WHERE order_id = $1`,
+    orderId, courierId, assignedBase, unassignedBase,
+  );
+  const courierNet = nets?.courier_net || 0;
+  const platformNet = nets?.platform_net || 0;
+  if (courierNet === 0 && platformNet === 0) return 0;
+  if (courierNet < 0 || platformNet < 0) {
+    throw new Error(
+      `courier_unassignment_negative_net:${orderId}:${courierId}:` +
+      `${courierNet}:${platformNet}`);
+  }
+  const episode = (await countLedgerEpisodes(db, unassignedBase)) + 1;
+  const base = `${unassignedBase}:ep${episode}`;
+  const entries = [
+    {
+      event_key: `${base}:courier`,
+      entry_type: 'courier_guarantee_unassigned_reversal',
+      beneficiary_type: 'courier', beneficiary_id: courierId,
+      amount_cents: -courierNet,
+      metadata: { episode, reason, indemnity_cents: 0 },
+    },
+    {
+      event_key: `${base}:unassigned`,
+      entry_type: 'courier_guarantee_unassigned_restored',
+      beneficiary_type: 'courier', beneficiary_id: null,
+      amount_cents: courierNet + platformNet,
+      metadata: { episode, reason },
+    },
+  ];
+  if (platformNet > 0) {
+    entries.push({
+      event_key: `${base}:platform_delivery`,
+      entry_type: 'platform_delivery_retained_reversal',
+      beneficiary_type: 'platform', beneficiary_id: null,
+      amount_cents: -platformNet,
+      metadata: { episode, reason },
+    });
+  }
+  return writeLedgerGroup(db, {
+    eventGroup: base,
+    orderId,
+    entries,
+    metadata: { episode, reason },
   });
 }
