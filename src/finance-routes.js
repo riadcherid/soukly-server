@@ -9,6 +9,7 @@ import { requireMerchant, requireMerchantBusiness } from './merchants.js';
 import { requireCourier, requireCourierBusiness } from './courier.js';
 import {
   computePricing,
+  courierPayBreakdown,
   createPricingVersion,
   getActivePricing,
   listPricingVersions,
@@ -149,10 +150,18 @@ adminFinanceRouter.get('/finance/summary', async (req, res) => {
     gmv_products_cents: sum((r) => r.subtotal_products_cents),
     commissions_cents: sum((r) => r.commission_cents),
     service_fees_cents: sum((r) => r.service_fee_cents),
-    delivery_fees_due_cents: sum((r) => r.delivery_fee_cents),
+    // Règle 2026-12-30 : dû livreur selon le snapshot
+    // d'assignation (voiture Soukly = pourboire seulement,
+    // livraison retenue par Soukly à part).
+    delivery_fees_due_cents: sum(
+      (r) => courierPayBreakdown(r).delivery_fee_cents),
+    platform_delivery_cents: sum(
+      (r) => courierPayBreakdown(r).platform_delivery_cents),
     tips_due_cents: sum((r) => r.tip_cents),
-    complements_cents: sum((r) => r.complement_cents),
-    courier_guaranteed_cents: sum((r) => r.courier_guaranteed_cents),
+    complements_cents: sum(
+      (r) => courierPayBreakdown(r).complement_cents),
+    courier_guaranteed_cents: sum(
+      (r) => courierPayBreakdown(r).guaranteed_cents),
     merchant_net_cents: sum((r) => r.merchant_net_cents),
     platform_gross_cents: sum((r) => r.platform_gross_cents),
     platform_contribution_cents: sum(
@@ -284,8 +293,12 @@ adminFinanceRouter.patch('/finance/payouts/:id', async (req, res) => {
 
 // --- Relevés propriétaires ---
 
-function statementRow(row) {
+function statementRow(row, audience = 'merchant') {
   const snap = snapshotOf(row);
+  // Relevé livreur : gain selon le snapshot d'assignation
+  // (voiture Soukly = pourboire seulement, livraison jamais
+  // présentée comme gain). Relevé commerce inchangé.
+  const pay = audience === 'courier' ? courierPayBreakdown(row) : null;
   return {
     order_id: row.id,
     status: row.status,
@@ -293,10 +306,17 @@ function statementRow(row) {
     subtotal_products_cents: row.subtotal_products_cents ?? null,
     commission_cents: row.commission_cents ?? null,
     service_fee_cents: row.service_fee_cents,
-    delivery_fee_cents: row.delivery_fee_cents,
+    delivery_fee_cents: pay
+      ? pay.delivery_fee_cents : row.delivery_fee_cents,
     tip_cents: row.tip_cents,
-    complement_cents: row.complement_cents ?? 0,
-    courier_guaranteed_cents: row.courier_guaranteed_cents ?? null,
+    complement_cents: pay
+      ? pay.complement_cents : (row.complement_cents ?? 0),
+    courier_guaranteed_cents: pay
+      ? pay.guaranteed_cents
+      : (row.courier_guaranteed_cents ?? null),
+    courier_vehicle_ownership: pay
+      ? pay.vehicle_ownership
+      : (row.courier_vehicle_ownership ?? null),
     merchant_net_cents: row.merchant_net_cents ?? null,
     total_cents: row.total_cents,
     pricing_version: snap?.pricing_version ?? null,
@@ -324,7 +344,7 @@ financeRouter.get(
          AND finance_snapshot IS NOT NULL ORDER BY id DESC LIMIT 500`,
       req.merchant.id,
     );
-    const statement = rows.map(statementRow);
+    const statement = rows.map((r) => statementRow(r, 'merchant'));
     return sendStatement(req, res, statement, {
       orders: statement.length,
       merchant_net_cents: statement.reduce(
@@ -345,7 +365,7 @@ financeRouter.get(
          AND finance_snapshot IS NOT NULL ORDER BY id DESC LIMIT 500`,
       req.courier.id,
     );
-    const statement = rows.map(statementRow);
+    const statement = rows.map((r) => statementRow(r, 'courier'));
     return sendStatement(req, res, statement, {
       orders: statement.length,
       courier_guaranteed_cents: statement.reduce(

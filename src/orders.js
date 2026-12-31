@@ -575,10 +575,21 @@ function publicOrder(
     distance_is_estimate: row.distance_is_estimate === true,
     merchant_net_cents: includeCommission
       ? (row.merchant_net_cents ?? null) : undefined,
+    // Règle livreur 2026-12-30 : snapshot de propriété du
+    // véhicule à l'assignation. Le gain livreur exposé suit le
+    // snapshot : voiture Soukly = pourboire seulement, aucun
+    // complément, la livraison n'est pas présentée comme gain.
+    // delivery_fee_cents ci-dessus reste le frais facturé au
+    // client (total à encaisser), pas un gain livreur.
+    courier_vehicle_ownership: includeCourierPay || includeCommission
+      ? (row.courier_vehicle_ownership ?? null) : undefined,
     complement_cents: includeCourierPay
-      ? (row.complement_cents ?? 0) : undefined,
+      ? courierPayBreakdown(row).complement_cents : undefined,
     courier_guaranteed_cents: includeCourierPay || includeCommission
-      ? (row.courier_guaranteed_cents ?? null) : undefined,
+      ? (row.courier_guaranteed_cents == null
+        && !row.finance_snapshot
+        ? null
+        : courierPayBreakdown(row).guaranteed_cents) : undefined,
     tps_cents: row.tps_cents ?? 0,
     tvq_cents: row.tvq_cents ?? 0,
     deposit_cents: row.deposit_cents ?? 0,
@@ -629,10 +640,22 @@ function publicOrder(
 /// livraison, ni contenu du panier). Seulement commerce, ramassage,
 /// ville/zone de livraison, distance, frais et montant à encaisser.
 /// Après acceptation, la livraison assignée donne le détail complet.
-export function publicCourierRequestOrder(row) {
+export function publicCourierRequestOrder(row, vehicleOwnership = null) {
   const full = publicOrder(row, [], {});
+  // Gain de l'offre selon le type du livreur qui regarde
+  // (règle 2026-12-30) : voiture personnelle = montant complet,
+  // voiture Soukly = pourboire seulement, livraison jamais
+  // présentée comme gain (delivery_fee_cents de l'offre = dû
+  // livreur, 0 en mode Soukly ; le total à encaisser reste).
+  const pay = courierPayBreakdown(
+    row, undefined, vehicleOwnership ?? row.courier_vehicle_ownership,
+  );
   return {
     ...full,
+    delivery_fee_cents: pay.delivery_fee_cents,
+    courier_vehicle_ownership: pay.vehicle_ownership,
+    complement_cents: pay.complement_cents,
+    courier_guaranteed_cents: pay.guaranteed_cents,
     customer_id: null,
     customer_name: null,
     customer_email: null,
@@ -2676,28 +2699,36 @@ ordersRouter.patch('/orders/:id/assign', requireAdmin, async (req, res) => {
   }
   try {
     await transaction(async (db) => {
+      let courierRow = null;
       if (courierId != null) {
         // LIV-OFFER-02 : même garde que tous les chemins —
         // verrou livreur, éligibilité dure (approuvé + double
         // vérification + identité), plafond 4 actives + offres
         // proposées, sous verrou.
-        await lockEligibleCourier(db, courierId);
+        courierRow = await lockEligibleCourier(db, courierId);
         await assertCourierCapacity(db, courierId);
       }
+      // Snapshot propriété du véhicule à l'assignation (règle
+      // 2026-12-30) ; retrait du livreur = snapshot effacé.
       const updated = await db.run(
-        `UPDATE orders SET courier_id = $1, updated_at = $2
+        `UPDATE orders SET courier_id = $1, updated_at = $2,
+           courier_vehicle_ownership = $6
          WHERE id = $3 AND status = $4
            AND courier_id IS NOT DISTINCT FROM $5
            AND status NOT IN ('terminee', 'annulee')
          RETURNING *`,
         courierId, new Date().toISOString(), id,
         order.status, order.courier_id ?? null,
+        courierRow?.vehicle_ownership ?? null,
       );
       if (updated.rows.length === 0) {
         throw orderError(409, 'transition_invalid');
       }
       if (courierId != null) {
-        await recordCourierAssignment(db, updated.rows[0], courierId);
+        await recordCourierAssignment(
+          db, updated.rows[0], courierId,
+          courierRow?.vehicle_ownership,
+        );
       }
       await recordOrderEvent(db, {
         orderId: id, eventType: 'courier_assignment',

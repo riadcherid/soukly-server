@@ -1569,6 +1569,7 @@ function adminAccountSummary(role, row) {
       ...base,
       username: row.username || null,
       vehicle_type: row.vehicle_type || null,
+      vehicle_ownership: row.vehicle_ownership || 'personnel',
     };
   }
   return { ...base, username: row.username || null, language: row.language || null };

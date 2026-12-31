@@ -1580,3 +1580,41 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS
   dropoff_instruction_at TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS
   dropoff_instruction_source TEXT;
+
+-- Règle livreur Riad 2026-12-30 (0.9.8) : propriété du véhicule.
+-- 'personnel' (défaut, modèle actuel) = sa voiture, commission,
+-- montant complet (livraison + pourboire + complément).
+-- 'soukly' = voiture à Soukly, payé à l'heure hors app, gain
+-- dans l'app = pourboire seulement, livraison pour Soukly.
+-- Réglable par l'admin seulement. Snapshot sur la commande à
+-- l'assignation (et sur l'offre batching à la proposition) :
+-- l'historique ne change pas si le type change après.
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS
+  vehicle_ownership TEXT NOT NULL DEFAULT 'personnel';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS
+  courier_vehicle_ownership TEXT;
+ALTER TABLE batching_offers ADD COLUMN IF NOT EXISTS
+  courier_vehicle_ownership TEXT;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'couriers_vehicle_ownership_check') THEN
+    ALTER TABLE couriers ADD CONSTRAINT
+      couriers_vehicle_ownership_check
+      CHECK (vehicle_ownership IN ('personnel', 'soukly'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'orders_courier_vehicle_ownership_check') THEN
+    ALTER TABLE orders ADD CONSTRAINT
+      orders_courier_vehicle_ownership_check
+      CHECK (courier_vehicle_ownership IS NULL
+        OR courier_vehicle_ownership IN ('personnel', 'soukly'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'batching_offers_vehicle_ownership_check') THEN
+    ALTER TABLE batching_offers ADD CONSTRAINT
+      batching_offers_vehicle_ownership_check
+      CHECK (courier_vehicle_ownership IS NULL
+        OR courier_vehicle_ownership IN ('personnel', 'soukly'));
+  END IF;
+END $$;

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSmsConfigured } from './sms.js';
 
-export const SERVER_VERSION = '0.9.7';
+export const SERVER_VERSION = '0.9.8';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 

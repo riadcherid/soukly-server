@@ -494,6 +494,8 @@ function publicCourierRow(row) {
     email: row.email || null,
     phone: row.phone || null,
     status: row.status || 'approuve',
+    // Propriété du véhicule (règle 2026-12-30) : admin seulement.
+    vehicle_ownership: row.vehicle_ownership || 'personnel',
     email_verified: Boolean(row.email_verified_at),
     phone_verified: Boolean(row.phone_verified_at),
     created_at: row.created_at,
@@ -534,6 +536,12 @@ adminRouter.post('/couriers', async (req, res) => {
   const password = String(req.body?.password || '');
   const name = String(req.body?.name || '').trim() || null;
   const email = normalizeAdminCourierEmail(req.body?.email);
+  const vehicleOwnership = req.body?.vehicle_ownership == null
+    ? 'personnel' : String(req.body.vehicle_ownership);
+  if (!['personnel', 'soukly'].includes(vehicleOwnership)) {
+    return res.status(400).json(
+      { ok: false, error: 'vehicle_ownership_invalid' });
+  }
   if (!COURIER_USERNAME_REGEX.test(username)) {
     return res.status(400).json({ ok: false, error: 'username_invalid' });
   }
@@ -560,17 +568,24 @@ adminRouter.post('/couriers', async (req, res) => {
   // attente d'approbation + double vérification).
   const now = new Date().toISOString();
   const result = await run(
-    `INSERT INTO couriers (username, name, email, password_hash, created_at, status, email_verified_at, phone_verified_at)
-     VALUES ($1, $2, $3, $4, $5, 'approuve', $5, $5) RETURNING *`,
+    `INSERT INTO couriers (username, name, email, password_hash, created_at, status, email_verified_at, phone_verified_at, vehicle_ownership)
+     VALUES ($1, $2, $3, $4, $5, 'approuve', $5, $5, $6) RETURNING *`,
     username, name, email, await hashPassword(password), now,
+    vehicleOwnership,
   );
   return res.status(201).json({ ok: true, courier: publicCourierRow(result.rows[0]) });
 });
 
 // PATCH /api/admin/couriers/{id} — attacher/corriger le courriel
-// d'un livreur (anciens comptes sans courriel) et/ou réinitialiser
-// son mot de passe par l'admin. Corps : { email?, password? }.
-// Un nouveau mot de passe invalide les sessions du livreur.
+// d'un livreur (anciens comptes sans courriel), réinitialiser
+// son mot de passe et/ou régler la propriété du véhicule
+// (règle 2026-12-30 : 'personnel' commission montant complet,
+// 'soukly' à l'heure pourboire seulement ; admin seulement,
+// jamais le livreur lui-même, effet sur les prochaines
+// assignations — les snapshots des commandes déjà assignées
+// ne changent pas). Corps : { email?, password?,
+// vehicle_ownership? }. Un nouveau mot de passe invalide les
+// sessions du livreur.
 adminRouter.patch('/couriers/:id', async (req, res) => {
   const id = Number(req.params.id);
   const courier = await get('SELECT * FROM couriers WHERE id = $1', id);
@@ -578,7 +593,9 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
 
   const hasEmail = Object.hasOwn(req.body || {}, 'email');
   const hasPassword = Object.hasOwn(req.body || {}, 'password');
-  if (!hasEmail && !hasPassword) {
+  const hasOwnership = Object.hasOwn(
+    req.body || {}, 'vehicle_ownership');
+  if (!hasEmail && !hasPassword && !hasOwnership) {
     return res.status(400).json({ ok: false, error: 'nothing_to_update' });
   }
   const email = hasEmail
@@ -586,6 +603,13 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
     : courier.email;
   if (email === undefined) {
     return res.status(400).json({ ok: false, error: 'email_invalid' });
+  }
+  const vehicleOwnership = hasOwnership
+    ? String(req.body.vehicle_ownership || '')
+    : (courier.vehicle_ownership || 'personnel');
+  if (!['personnel', 'soukly'].includes(vehicleOwnership)) {
+    return res.status(400).json(
+      { ok: false, error: 'vehicle_ownership_invalid' });
   }
   const password = hasPassword ? String(req.body.password || '') : null;
   if (hasPassword) {
@@ -619,7 +643,8 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
            ELSE password_hash
          END,
          session_version = session_version +
-           CASE WHEN $4::boolean THEN 1 ELSE 0 END
+           CASE WHEN $4::boolean THEN 1 ELSE 0 END,
+         vehicle_ownership = $7
      WHERE id = $6
      RETURNING *`,
     email,
@@ -628,7 +653,16 @@ adminRouter.patch('/couriers/:id', async (req, res) => {
     hasPassword,
     hasPassword ? await hashPassword(password) : null,
     id,
+    vehicleOwnership,
   );
+  if (hasOwnership &&
+      vehicleOwnership !== (courier.vehicle_ownership || 'personnel')) {
+    await logAdminEvent(req, 'courier_vehicle_ownership_changed', {
+      courier_id: id,
+      from: courier.vehicle_ownership || 'personnel',
+      to: vehicleOwnership,
+    });
+  }
   return res.json({ ok: true, courier: publicCourierRow(result.rows[0]) });
 });
 

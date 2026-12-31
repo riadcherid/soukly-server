@@ -76,6 +76,10 @@ export function publicCourier(row) {
     email: row.email || null,
     phone: row.phone || null,
     vehicle_type: row.vehicle_type || null,
+    // Propriété du véhicule (règle 2026-12-30), réglée par
+    // l'admin seulement : 'personnel' (commission) ou
+    // 'soukly' (à l'heure, pourboire seulement dans l'app).
+    vehicle_ownership: row.vehicle_ownership || 'personnel',
     address: row.address || null,
     city: row.city || null,
     postal_code: row.postal_code || null,
@@ -260,7 +264,8 @@ courierRouter.get('/courier/requests', requireCourier, requireCourierBusiness, a
      ORDER BY o.courier_requested_at, o.id`,
   );
   // S04 : DTO minimal sans données personnelles avant acceptation.
-  const orders = rows.map(publicCourierRequestOrder);
+  const orders = rows.map((row) =>
+    publicCourierRequestOrder(row, req.courier.vehicle_ownership));
   return res.json({ ok: true, orders });
 });
 
@@ -297,12 +302,13 @@ courierRouter.post(
         // LIV-OFFER-02 : verrou + éligibilité dure + plafond
         // (actives + offres proposées) sous verrou, comme tous
         // les chemins d'attribution.
-        await lockEligibleCourier(db, req.courier.id);
+        const lockedCourier = await lockEligibleCourier(db, req.courier.id);
         await assertCourierCapacity(db, req.courier.id, {
           maxOrders, nowIso: now,
         });
         const result = await db.run(
-          `UPDATE orders SET courier_id = $1, updated_at = $2
+          `UPDATE orders SET courier_id = $1, updated_at = $2,
+             courier_vehicle_ownership = $4
            WHERE id = $3
              AND courier_id IS NULL
              AND courier_requested_at IS NOT NULL
@@ -310,6 +316,7 @@ courierRouter.post(
              AND status IN ('en_preparation', 'prete')
            RETURNING *`,
           req.courier.id, now, id,
+          lockedCourier.vehicle_ownership || 'personnel',
         );
         if (result.rows.length === 0) {
           const order = await db.get(
@@ -321,7 +328,8 @@ courierRouter.post(
         }
         // Garantie livreur au journal financier, même transaction.
         await finance.recordCourierAssignment(
-          db, result.rows[0], req.courier.id);
+          db, result.rows[0], req.courier.id,
+          lockedCourier.vehicle_ownership);
         await recordOrderEvent(db, {
           orderId: id, eventType: 'courier_assignment',
           fromStatus: result.rows[0].status,
@@ -361,7 +369,7 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
     return res.status(409).json({ ok: false, error: 'not_a_delivery' });
   }
   if (order.status === 'en_livraison') {
-    return res.json({ ok: true, order: await loadOrderWithItems(id) });
+    return res.json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
   }
   if (order.status !== 'en_preparation' && order.status !== 'prete') {
     return res.status(409).json({ ok: false, error: 'order_not_ready' });
@@ -397,14 +405,14 @@ courierRouter.post('/courier/deliveries/:id/start', requireCourier, requireCouri
     const fresh = await loadAssignedOrder(id, req.courier.id);
     if (!fresh) return res.status(404).json({ ok: false, error: 'order_not_found' });
     if (fresh.status === 'en_livraison') {
-      return res.json({ ok: true, order: await loadOrderWithItems(id) });
+      return res.json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
     }
     return res.status(409).json({
       ok: false,
       error: isClosedOrderStatus(fresh.status) ? 'order_closed' : 'order_not_ready',
     });
   }
-  const full = await loadOrderWithItems(id);
+  const full = await loadOrderWithItems(id, { includeCourierPay: true });
   return res.json({ ok: true, order: full });
 });
 
@@ -437,7 +445,7 @@ courierRouter.post('/courier/deliveries/:id/picked-up', requireCourier, requireC
     const order = await loadAssignedOrder(id, req.courier.id);
     if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
     if (order.status === 'en_livraison' && order.picked_up_at) {
-      return res.json({ ok: true, order: await loadOrderWithItems(id) });
+      return res.json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
     }
     return res.status(409).json({
       ok: false,
@@ -445,7 +453,7 @@ courierRouter.post('/courier/deliveries/:id/picked-up', requireCourier, requireC
         ? 'order_closed' : 'order_not_in_delivery',
     });
   }
-  return res.json({ ok: true, order: await loadOrderWithItems(id) });
+  return res.json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
 });
 
 // POST /api/courier/deliveries/{id}/depart — quitter le commerce
@@ -477,7 +485,7 @@ courierRouter.post('/courier/deliveries/:id/depart', requireCourier, requireCour
     if (!order) return res.status(404).json({ ok: false, error: 'order_not_found' });
     if (order.status === 'en_livraison' && order.picked_up_at &&
         order.courier_trip_stage === 'en_livraison') {
-      return res.json({ ok: true, order: await loadOrderWithItems(id) });
+      return res.json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
     }
     return res.status(409).json({
       ok: false,
@@ -487,7 +495,7 @@ courierRouter.post('/courier/deliveries/:id/depart', requireCourier, requireCour
           : 'order_not_in_delivery'),
     });
   }
-  return res.json({ ok: true, order: await loadOrderWithItems(id) });
+  return res.json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
 });
 
 // POST /api/courier/deliveries/{id}/position — envoyer sa position
@@ -642,12 +650,12 @@ async function finalizeDelivery(order, {
     const fresh = await get('SELECT * FROM orders WHERE id = $1', order.id);
     if (fresh?.status === 'terminee' &&
         (courierId == null || fresh.courier_id === courierId)) {
-      return loadOrderWithItems(order.id);
+      return loadOrderWithItems(order.id, { includeCourierPay: true });
     }
     throw orderError(409, isClosedOrderStatus(fresh?.status)
       ? 'order_closed' : 'transition_invalid');
   }
-  return loadOrderWithItems(order.id);
+  return loadOrderWithItems(order.id, { includeCourierPay: true });
 }
 
 // POST /api/courier/deliveries/{id}/confirm — confirmer la remise
@@ -747,7 +755,7 @@ courierRouter.post('/courier/deliveries/:id/dropoff-photo', requireCourier, requ
       ownerId: req.courier.id, purpose: 'dropoff_proof',
       orderId: id, visibility: 'private',
     });
-    return res.status(201).json({ ok: true, order: await loadOrderWithItems(id) });
+    return res.status(201).json({ ok: true, order: await loadOrderWithItems(id, { includeCourierPay: true }) });
   });
 });
 

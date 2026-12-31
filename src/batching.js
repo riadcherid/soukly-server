@@ -64,8 +64,11 @@ async function saveBatchingConfig(config) {
 
 /// Revenu livreur garanti (finance v1.0) : 100 % livraison +
 /// 100 % pourboire + complément Soukly, figé au snapshot.
-export function courierEarningsCents(order) {
-  return courierPayBreakdown(order).guaranteed_cents;
+/// Voiture Soukly (règle 2026-12-30) : pourboire seulement.
+export function courierEarningsCents(order, vehicleOwnership = null) {
+  return courierPayBreakdown(
+    order, undefined, vehicleOwnership,
+  ).guaranteed_cents;
 }
 export { courierPayBreakdown };
 
@@ -159,6 +162,7 @@ async function loadEligibleCouriers(db, config, now) {
       id: row.id,
       name: row.name || row.username,
       vehicle_type: row.vehicle_type,
+      vehicle_ownership: row.vehicle_ownership || 'personnel',
       capacity_units: row.capacity_units,
       batching_available: Boolean(row.batching_available),
       position: fresh ? { lat: Number(row.pos_lat), lng: Number(row.pos_lng) } : null,
@@ -317,22 +321,28 @@ export async function runBatchingCycle({ now = Date.now() } = {}) {
           row.id,
         );
         if (existing) return null;
+        // Gain de l'offre selon le type du livreur visé
+        // (voiture Soukly = pourboire seulement), figé dans
+        // l'offre avec le snapshot de propriété.
+        const offerPay = courierPayBreakdown(
+          row, undefined, courier.vehicle_ownership);
         const inserted = await tx.run(
           `INSERT INTO batching_offers
              (order_id, courier_id, status, mode, added_delay_minutes,
               detour_km, earnings_cents, route, expires_at, created_at,
               delivery_fee_cents, tip_cents, complement_cents,
-              guaranteed_cents)
+              guaranteed_cents, courier_vehicle_ownership)
            VALUES ($1, $2, 'proposed', $3, $4, $5, $6, $7::jsonb, $8, $9,
-                   $10, $11, $12, $6)
+                   $10, $11, $12, $6, $13)
            RETURNING *`,
           row.id, courier.id, mode,
           evaluation.max_added_delay_minutes, evaluation.detour_km,
-          courierEarningsCents(row),
+          courierEarningsCents(row, courier.vehicle_ownership),
           JSON.stringify(evaluation.plan.steps), expiresAt, nowIso,
-          courierPayBreakdown(row).delivery_fee_cents,
-          courierPayBreakdown(row).tip_cents,
-          courierPayBreakdown(row).complement_cents,
+          offerPay.delivery_fee_cents,
+          offerPay.tip_cents,
+          offerPay.complement_cents,
+          offerPay.vehicle_ownership,
         );
         // NOTIF-02 : ETA + notification d'offre, même
         // transaction que la création de l'offre.
@@ -447,19 +457,23 @@ async function assignOrderToCourier(tx, {
   // LIV-OFFER-02 garde centrale : éligibilité dure + plafond 4
   // sous verrou livreur, sur tout chemin batching/admin, force
   // incluse. Lève 409 si refusé (transaction annulée).
-  await lockEligibleCourier(tx, courier.id);
+  const lockedCourier = await lockEligibleCourier(tx, courier.id);
   await assertCourierCapacity(tx, courier.id, {
     excludeOfferId, countProposed, nowIso,
   });
+  // Snapshot propriété du véhicule à l'assignation (règle
+  // 2026-12-30), lu sous verrou : l'historique ne bouge plus.
+  const ownership = lockedCourier.vehicle_ownership || 'personnel';
   const updated = await tx.run(
-    `UPDATE orders SET courier_id = $1, updated_at = $2
+    `UPDATE orders SET courier_id = $1, updated_at = $2,
+       courier_vehicle_ownership = $4
      WHERE id = $3 AND courier_id IS NULL AND mode = 'livraison'
        AND status IN ('en_preparation', 'prete')
      RETURNING id`,
-    courier.id, nowIso, order.id,
+    courier.id, nowIso, order.id, ownership,
   );
   if (updated.rows.length === 0) return false;
-  await recordCourierAssignment(tx, order, courier.id);
+  await recordCourierAssignment(tx, order, courier.id, ownership);
   await tx.run(
     `INSERT INTO batching_assignments
        (order_id, courier_id, mode, assigned_via, added_delay_minutes,
@@ -504,7 +518,7 @@ batchingRouter.get(
       : null;
     const orders = [];
     for (const row of rows) {
-      const full = await loadOrderWithItems(row.id);
+      const full = await loadOrderWithItems(row.id, { includeCourierPay: true });
       orders.push({
         ...full,
         earnings_cents: courierEarningsCents(row),
@@ -518,7 +532,13 @@ batchingRouter.get(
       `SELECT bo.*, o.*, m.name AS merchant_name,
               bo.id AS offer_id, bo.mode AS offer_mode,
               bo.earnings_cents AS offer_earnings_cents,
-              bo.expires_at AS offer_expires_at
+              bo.expires_at AS offer_expires_at,
+              bo.delivery_fee_cents AS offer_delivery_fee_cents,
+              bo.tip_cents AS offer_tip_cents,
+              bo.complement_cents AS offer_complement_cents,
+              bo.guaranteed_cents AS offer_guaranteed_cents,
+              bo.courier_vehicle_ownership
+                AS offer_vehicle_ownership
        FROM batching_offers bo JOIN orders o ON o.id = bo.order_id
        LEFT JOIN merchants m ON m.id = o.merchant_id
        WHERE bo.courier_id = $1 AND bo.status = 'proposed'
@@ -533,17 +553,22 @@ batchingRouter.get(
       detour_km: row.detour_km == null ? null : Number(row.detour_km),
       earnings_cents: row.offer_earnings_cents,
       pay_breakdown: {
-        delivery_fee_cents: row.delivery_fee_cents ?? null,
-        tip_cents: row.tip_cents ?? null,
-        complement_cents: row.complement_cents ?? null,
-        guaranteed_cents: row.guaranteed_cents ?? row.offer_earnings_cents,
+        vehicle_ownership: row.offer_vehicle_ownership
+          || req.courier.vehicle_ownership || 'personnel',
+        delivery_fee_cents: row.offer_delivery_fee_cents ?? null,
+        tip_cents: row.offer_tip_cents ?? null,
+        complement_cents: row.offer_complement_cents ?? null,
+        guaranteed_cents: row.offer_guaranteed_cents
+          ?? row.offer_earnings_cents,
       },
       lot_total_guaranteed_cents:
         orders.reduce((sum, o) => sum + o.earnings_cents, 0) +
-        (row.guaranteed_cents ?? row.offer_earnings_cents),
+        (row.offer_guaranteed_cents ?? row.offer_earnings_cents),
       expires_at: row.offer_expires_at,
       route: row.route ?? [],
-      order: publicCourierRequestOrder(row),
+      order: publicCourierRequestOrder(
+        row, row.offer_vehicle_ownership
+          || req.courier.vehicle_ownership),
     }));
     const pending = await loadPendingOrders({ all, get, run });
     const couriers = await loadEligibleCouriers({ all, get, run }, config, now);
@@ -725,7 +750,8 @@ batchingRouter.post(
         ok: false, error: outcome.error, reasons: outcome.reasons,
       });
     }
-    const full = await loadOrderWithItems(outcome.orderId);
+    const full = await loadOrderWithItems(
+      outcome.orderId, { includeCourierPay: true });
     return res.json({ ok: true, order: full, mode: outcome.mode, steps: outcome.plan.steps });
   },
 );
@@ -983,6 +1009,7 @@ adminBatchingRouter.post('/batching/assign', async (req, res) => {
         courier = {
           id: courierRow.id,
           vehicle_type: courierRow.vehicle_type,
+          vehicle_ownership: courierRow.vehicle_ownership || 'personnel',
           capacity_units: courierRow.capacity_units,
           position: pos ? { lat: Number(pos.lat), lng: Number(pos.lng) } : null,
           active_rows: activeRows,

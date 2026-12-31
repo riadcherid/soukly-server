@@ -217,30 +217,74 @@ export function estimateDistanceMeters(from, to, params = DEFAULT_PRICING_PARAMS
   return Math.round(straightMeters * (params.road_factor_milli / 1000));
 }
 
+/// Propriété du véhicule du livreur (règle Riad 2026-12-30) :
+/// 'personnel' = sa voiture, commission, montant complet ;
+/// 'soukly' = voiture à Soukly, payé à l'heure hors app, gain
+/// dans l'app = pourboire seulement. Défaut 'personnel' : aucun
+/// changement pour les livreurs actuels. Réglable admin seulement.
+export const VEHICLE_OWNERSHIPS = ['personnel', 'soukly'];
+
+export function normalizeVehicleOwnership(value) {
+  return VEHICLE_OWNERSHIPS.includes(value) ? value : 'personnel';
+}
+
 /// Rémunération livreur figée d'une commande (snapshot financier
 /// si présent, sinon reconstruction depuis les colonnes figées ;
 /// anciennes commandes sans snapshot : livraison + pourboire,
 /// sans complément rétroactif inventé).
-export function courierPayBreakdown(order, params = DEFAULT_PRICING_PARAMS) {
+///
+/// Propriété du véhicule : snapshot d'assignation de la commande
+/// (`courier_vehicle_ownership`), ou `ownershipOverride` pour une
+/// offre pas encore assignée (type actuel du livreur visé).
+/// Voiture Soukly : dû au livreur = pourboire seulement, aucun
+/// complément 2 $ ; livraison + complément non versé restent à
+/// Soukly (`platform_delivery_cents`). Les champs
+/// delivery_fee_cents / complement_cents du breakdown sont les
+/// montants DUS AU LIVREUR (0 en mode Soukly) : aucun montant de
+/// livraison n'est présenté comme son gain.
+export function courierPayBreakdown(
+  order,
+  params = DEFAULT_PRICING_PARAMS,
+  ownershipOverride = null,
+) {
+  const ownership = normalizeVehicleOwnership(
+    ownershipOverride ?? order?.courier_vehicle_ownership,
+  );
   const snap = order?.finance_snapshot;
+  let delivery;
+  let tip;
+  let complement;
+  let source;
   if (snap && Number.isInteger(snap.courier_guaranteed_cents)) {
+    delivery = snap.delivery_fee_cents ?? order.delivery_fee_cents ?? 0;
+    tip = snap.tip_cents ?? order.tip_cents ?? 0;
+    complement = snap.complement_cents ?? 0;
+    source = 'finance_snapshot';
+  } else {
+    delivery = Number(order?.delivery_fee_cents) || 0;
+    tip = Number(order?.tip_cents) || 0;
+    complement = Number(order?.complement_cents) || 0;
+    source = complement > 0 ? 'order_columns' : 'legacy_no_complement';
+  }
+  if (ownership === 'soukly') {
     return {
-      delivery_fee_cents: snap.delivery_fee_cents ?? order.delivery_fee_cents ?? 0,
-      tip_cents: snap.tip_cents ?? order.tip_cents ?? 0,
-      complement_cents: snap.complement_cents ?? 0,
-      guaranteed_cents: snap.courier_guaranteed_cents,
-      source: 'finance_snapshot',
+      vehicle_ownership: ownership,
+      delivery_fee_cents: 0,
+      tip_cents: tip,
+      complement_cents: 0,
+      guaranteed_cents: tip,
+      platform_delivery_cents: delivery + complement,
+      source,
     };
   }
-  const delivery = Number(order?.delivery_fee_cents) || 0;
-  const tip = Number(order?.tip_cents) || 0;
-  const complement = Number(order?.complement_cents) || 0;
   return {
+    vehicle_ownership: ownership,
     delivery_fee_cents: delivery,
     tip_cents: tip,
     complement_cents: complement,
     guaranteed_cents: delivery + tip + complement,
-    source: complement > 0 ? 'order_columns' : 'legacy_no_complement',
+    platform_delivery_cents: 0,
+    source,
   };
 }
 
@@ -428,27 +472,51 @@ export function orderCreatedLedgerEntries(order, finance) {
 
 /// Transfert de la garantie livreur à l'assignation (append-only,
 /// idempotent par commande+livreur) : le dû non assigné créé à la
-/// commande devient dû au livreur assigné, sans double écriture.
-export async function recordCourierAssignment(db, order, courierId) {
-  const pay = courierPayBreakdown(order);
-  if (pay.guaranteed_cents <= 0 || !courierId) return 0;
+/// commande (livraison + pourboire + complément) devient dû au
+/// livreur assigné, sans double écriture.
+///
+/// Voiture Soukly (règle Riad 2026-12-30) : le livreur ne reçoit
+/// que le pourboire ; la livraison et le complément non versé
+/// sont comptabilisés pour Soukly (platform), jamais pour le
+/// livreur. `ownership` = type du livreur au moment de
+/// l'assignation (snapshot posé sur la commande par l'appelant,
+/// dans la même transaction) ; absent = snapshot de la commande,
+/// sinon 'personnel'.
+export async function recordCourierAssignment(
+  db, order, courierId, ownership = null,
+) {
+  if (!courierId) return 0;
+  const pay = courierPayBreakdown(order, DEFAULT_PRICING_PARAMS, ownership);
+  const unassignedDue = pay.guaranteed_cents + pay.platform_delivery_cents;
+  if (unassignedDue <= 0) return 0;
+  const base = `order:${order.id}:assigned:${courierId}`;
+  const entries = [
+    {
+      event_key: `${base}:courier`,
+      entry_type: 'courier_guarantee_assigned',
+      beneficiary_type: 'courier', beneficiary_id: courierId,
+      amount_cents: pay.guaranteed_cents,
+      metadata: { ...pay },
+    },
+    {
+      event_key: `${base}:unassigned`,
+      entry_type: 'courier_guarantee_unassigned_offset',
+      beneficiary_type: 'courier', beneficiary_id: null,
+      amount_cents: -unassignedDue,
+    },
+  ];
+  if (pay.platform_delivery_cents > 0) {
+    entries.push({
+      event_key: `${base}:platform_delivery`,
+      entry_type: 'platform_delivery_retained',
+      beneficiary_type: 'platform', beneficiary_id: null,
+      amount_cents: pay.platform_delivery_cents,
+      metadata: { ...pay },
+    });
+  }
   return writeLedgerGroup(db, {
-    eventGroup: `order:${order.id}:assigned:${courierId}`,
+    eventGroup: base,
     orderId: order.id,
-    entries: [
-      {
-        event_key: `order:${order.id}:assigned:${courierId}:courier`,
-        entry_type: 'courier_guarantee_assigned',
-        beneficiary_type: 'courier', beneficiary_id: courierId,
-        amount_cents: pay.guaranteed_cents,
-        metadata: { ...pay },
-      },
-      {
-        event_key: `order:${order.id}:assigned:${courierId}:unassigned`,
-        entry_type: 'courier_guarantee_unassigned_offset',
-        beneficiary_type: 'courier', beneficiary_id: null,
-        amount_cents: -pay.guaranteed_cents,
-      },
-    ],
+    entries,
   });
 }
